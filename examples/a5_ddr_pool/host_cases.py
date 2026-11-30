@@ -9,7 +9,8 @@ import socket
 import threading
 import time
 
-from pool import ALIGN, BACKING_BYTES, DATA_BYTES, decode_bytes, emit, encode_bytes, rpc, sha
+from host_ub import HostIO
+from pool import ALIGN, BACKING_BYTES, DATA_BYTES, emit, rpc, sha
 
 
 def check(value, message):
@@ -54,12 +55,23 @@ class Client:
     def use(self, op, lease, **kwargs):
         return self.call(op, binding=self.binding, lease=lease, **kwargs)
 
-    def write(self, lease, data, error=None):
-        return self.use("write", lease, payload=encode_bytes(data), sha256=sha(data), error=error)
+    def transfer(self, lease, data=None, discard=False):
+        write = data is not None
+        size = len(data) if write else lease["nbytes"]
+        grant = self.use("host_begin", lease, nbytes=size, write=write)
+        received, transport = self.config["io"].copy(grant, lease["offset"], size, data)
+        digest = sha(data if write else received)
+        result = self.use("host_finish", lease, sha256=digest, discard=discard)
+        emit("host_transfer_completed", node=self.config["node"], region=self.node,
+             operation="put" if write else "get", transport=transport, nbytes=size,
+             offset=lease["offset"], sha256=digest, discarded=discard)
+        return received, result
+
+    def write(self, lease, data, discard=False):
+        return self.transfer(lease, data, discard)[1]
 
     def read(self, lease):
-        result = self.use("read", lease)
-        data = decode_bytes(result["payload"])
+        data, result = self.transfer(lease)
         check(result["content_version"] == lease["content_version"], "version changed under read lease")
         check(sha(data) == result["sha256"], "read bytes disagree with owner checksum")
         return data
@@ -183,11 +195,11 @@ def negative(config, region):
         writer.acquire(1, ALIGN, "w", error="subrange_bounds_or_alignment")
         reader.acquire(0, ALIGN, "w", error="binding_rights")
         lease = writer.acquire(0, ALIGN, "w")
-        writer.use("write", {**lease, "generation": lease["generation"] + 1},
+        writer.use("host_begin", {**lease, "generation": lease["generation"] + 1},
                    error="stale_full_lease_identity")
-        writer.write(lease, b"short write", error="write_payload_validation")
+        writer.use("host_begin", lease, nbytes=11, write=True, error="host_transfer_extent")
         writer.use("release", lease)
-        writer.use("write", lease, error="lease_not_active")
+        writer.use("host_begin", lease, error="lease_not_active")
         with Client(config, region, "writer").session(100) as expired:
             time.sleep(0.18)
             expired.acquire(0, ALIGN, "w", error="stale_or_expired_binding")
@@ -195,7 +207,7 @@ def negative(config, region):
     check(before == audit(config, region, original), "failed write published or changed backing")
     with fault.session(), writer.session(), reader.session():
         lease = fault.acquire(3 * ALIGN, ALIGN, "w")
-        result = fault.use("host_fault", lease)
+        result = fault.write(lease, bytes([0xAF]) * 64 + original[3 * ALIGN + 64:], discard=True)
         check(result["state"] == "Unknown", "unconfirmed write was published")
         reader.acquire(3 * ALIGN, ALIGN, "r", error="overlapping_range_lease_conflict")
         writer.acquire(3 * ALIGN, ALIGN, "w", error="overlapping_range_lease_conflict")
@@ -209,8 +221,7 @@ def negative(config, region):
         check(reader.read(unrelated) == original[:ALIGN], "unaffected range became unavailable")
         reader.use("release", unrelated)
         emit("unknown_held", region=region, proof=quarantine)
-    # This fault is a completed synchronous CPU copy, with no native ticket
-    # and no in-flight write. Keep content invalid through owner teardown.
+    # The test discards a confirmed write to exercise isolation before invalidation.
     retired = Client(config, region, "control").call("invalidate_drained_host_fault")
     check(retired["segments"][3]["state"] == "Invalid" and not retired["unknown_leases"], "invalid content was published")
     emit("host_fault_invalidated", region=region, proof=retired)
@@ -249,8 +260,12 @@ def main():
         directory(config)
     elif args.action == "close":
         emit("owner_stop_ack", region=args.region, proof=Client(config, args.region, "control").call("stop"))
+    elif args.action == "native_control":
+        native_control(config, args.region)
     else:
-        globals()[args.action](config, args.region)
+        with HostIO(config["ub_device"], DATA_BYTES) as io:
+            config["io"] = io
+            globals()[args.action](config, args.region)
     emit("case_pass", action=args.action, region=args.region, pid=os.getpid())
 
 

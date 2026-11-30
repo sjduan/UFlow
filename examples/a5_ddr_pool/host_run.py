@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 
+from host_ub import DEVICE
 from pool import actor_key
 
 HERE = Path(__file__).resolve().parent
@@ -26,7 +27,7 @@ NODES = {
     "A": ("a5dt-1", "192.168.86.141"),
     "B": ("a5dt-2", "192.168.129.237"),
 }
-SOURCE_FILES = ("pool.py", "host_cases.py", "host_preflight.py")
+SOURCE_FILES = ("pool.py", "host_cases.py", "host_preflight.py", "host_ub.py")
 
 INSTALL = r"""
 import hashlib, json, os, shutil, sys, tarfile
@@ -106,7 +107,9 @@ def run(node, args, log, data=None, timeout=28, native_log=False):
 
 
 def package(paths=None):
-    paths = {name: HERE / name for name in SOURCE_FILES} if paths is None else paths
+    if paths is None:
+        paths = {name: HERE / name for name in SOURCE_FILES}
+        paths["host_ub.c"] = HERE / "native" / "host_ub.c"
     files = {name: path.read_bytes() for name, path in paths.items()}
     pins = {name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
             for name, data in files.items()}
@@ -184,8 +187,12 @@ def execute(case, evidence, continuation=None, max_seconds=110):
     def install(node):
         run(node, ["python3", "-I", "-S", "-c", INSTALL, str(scene[node]), json.dumps(pins)],
             evidence / f"install-{node}", data)
+        run(node, ["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-shared", "-fPIC",
+                   "-I/usr/include/ub/umdk/urma", str(scene[node] / "host_ub.c"), "-lurma",
+                   "-Wl,--no-undefined", "-o", str(scene[node] / "librun08_host_ub.so")],
+            evidence / f"build-host-ub-{node}", timeout=45)
         return run(node, logged(python_command(scene[node] / "host_preflight.py"),
-                               scene[node] / "preflight.log"), evidence / f"preflight-{node}")
+                               scene[node] / "preflight.log"), evidence / f"preflight-{node}", native_log=True)
 
     preflights = {node: install(node) for node in NODES}
     if not all(rows[-1]["event"] == "preflight_backing_retired" for rows in preflights.values()):
@@ -194,6 +201,7 @@ def execute(case, evidence, continuation=None, max_seconds=110):
     pool_id, pool_epoch = uuid.uuid4().hex, uuid.uuid4().hex
     owners, directory = {}, {}
     completed = []
+    ub_operations = []
     owner_codes = {}
     native_result = None
     matrix_pass = False
@@ -204,20 +212,23 @@ def execute(case, evidence, continuation=None, max_seconds=110):
             "rewrite": ("writer", "reader", "control"), "verify": ("reader", "control"),
             "negative": ("writer", "reader", "control", "fault"), "close": ("control",),
         }
-        config = {"node": node, "owners": directory,
+        config = {"node": node, "owners": directory, "ub_device": DEVICE,
                   "keys": {key: actor_key(secret, key) for key in actor_names[op]}}
         rows = run(node, logged(python_command(scene[node] / "host_cases.py", op, region),
                                       scene[node] / (name + ".log")),
-                   evidence / name, config_bytes(config))
+                   evidence / name, config_bytes(config), native_log=True)
         if rows[-1]["event"] != "case_pass":
             raise RuntimeError(f"{op} {region} did not pass")
         completed.append({"action": op, "node": node, "region": region,
                           "client_pid": rows[0]["pid"], "file": name + ".stdout"})
+        ub_operations.extend(row for row in rows if row["event"] == "host_transfer_completed"
+                             and row["transport"] == "host_ub_ctp")
 
     try:
         for node, (host, address) in NODES.items():
             owners[node] = Owner(node, scene[node], evidence, {
                 "node": node, "host": host, "address": address, "pool_id": pool_id,
+                "ub_device": DEVICE,
                 "pool_epoch": pool_epoch, "max_seconds": max_seconds,
                 "session_secret": secret.hex(), "peer_ipv4": [ipv4 for _, ipv4 in NODES.values()],
             })
@@ -231,6 +242,11 @@ def execute(case, evidence, continuation=None, max_seconds=110):
             client(owner, "verify", owner, f"04-owner-verify-{owner}")
             client(peer, "verify", owner, f"05-fresh-peer-verify-{owner}")
         client("B", "negative", "A", "06-negative-A-by-B")
+        witnessed = {(row["node"], row["region"], row["operation"]) for row in ub_operations}
+        required = {(peer, owner, kind) for owner, peer in (("A", "B"), ("B", "A"))
+                    for kind in ("get", "put")}
+        if not required <= witnessed:
+            raise RuntimeError("Host UB GET and PUT evidence required in both directions")
         matrix_pass = True
         if continuation is not None:
             native_result = continuation(scene, directory, secret, pool_id, pool_epoch)
@@ -252,7 +268,9 @@ def execute(case, evidence, continuation=None, max_seconds=110):
                 owner_codes[node] = "SSH timeout; remote proof unavailable"
         report = {"pool_id": pool_id, "pool_epoch": pool_epoch, "directory": directory,
                   "steps": completed, "owner_SSH_exits": owner_codes,
-                  "backends": {"allocator": "simpler POSIX_SHM", "host_payload": "owner CPU via peer TCP"},
+                  "backends": {"allocator": "simpler POSIX_SHM", "host_payload": "host_ub_ctp",
+                               "local_payload": "local_ddr"},
+                  "host_ub_transfers": ub_operations,
                   "host_pass": matrix_pass, "normal_owner_exit": set(owner_codes.values()) == {0}}
         if continuation is not None:
             report["device_result"] = native_result

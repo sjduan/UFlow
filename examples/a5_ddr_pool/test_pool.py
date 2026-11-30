@@ -77,5 +77,43 @@ class DeviceAuthorityTests(unittest.TestCase):
         self.assertTrue(self.authority.preserve_backing)
 
 
+class HostAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        self.authority = Authority({"node": "A", "host": "fixture", "pool_id": "P", "pool_epoch": "E",
+                                    "address": "fixture"}, TestBacking())
+        self.binding = self.operation("open")["result"]
+        self.lease = self.operation("acquire", offset=0, nbytes=ALIGN, mode="w")["result"]
+
+    def operation(self, op, **params):
+        return self.authority.dispatch({"op": op, "binding": getattr(self, "binding", None), **params},
+                                       "writer", "fixture")
+
+    def test_tcp_payload_operation_cannot_write_and_commit_requires_owner_digest(self):
+        old = self.authority.audit()["data_sha256"]
+        response = self.operation("write", lease=self.lease, payload="legacy")
+        self.assertEqual(response["error"], "unknown_operation")
+        self.assertEqual(self.authority.audit()["data_sha256"], old)
+        self.assertTrue(self.operation("host_begin", lease=self.lease, nbytes=ALIGN, write=True)["ok"])
+        self.assertEqual(self.operation("release", lease=self.lease)["error"], "confirmed_completion_required")
+        data = b"a" * ALIGN
+        self.authority.backing.view[ALIGN:2 * ALIGN] = data
+        response = self.operation("host_finish", lease=self.lease, sha256=sha(b"incorrect"))
+        self.assertEqual(response["error"], "host_owner_readback_failed")
+        self.assertEqual(self.authority.audit()["segments"][0]["state"], "Uncommitted")
+        response = self.operation("host_finish", lease=self.lease, sha256=sha(data))
+        self.assertEqual(response["result"]["content_version"], 1)
+        self.assertEqual(self.authority.audit()["segments"][0]["state"], "Committed")
+
+    def test_lost_host_completion_blocks_range_reuse(self):
+        self.assertTrue(self.operation("host_begin", lease=self.lease, nbytes=ALIGN, write=True)["ok"])
+        self.assertTrue(self.operation("close")["ok"])
+        proof = self.authority.audit()
+        self.assertEqual(proof["unknown_leases"], 1)
+        self.assertEqual(proof["segments"][0]["state"], "Unknown")
+        self.binding = self.operation("open")["result"]
+        response = self.operation("acquire", offset=0, nbytes=ALIGN, mode="w")
+        self.assertEqual(response["error"], "overlapping_range_lease_conflict")
+
+
 if __name__ == "__main__":
     unittest.main()

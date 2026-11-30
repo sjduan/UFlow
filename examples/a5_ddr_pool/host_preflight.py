@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from host_ub import DEVICE, LIBRARY, host_eid, load
 from pool import BACKING_BYTES, SimplerBacking, emit, require
 
 ROOT = Path("/data/pyptouser/duanshijin/run011-phase-a-20261127")
@@ -35,6 +36,8 @@ def main():
                   if ("commit" in k.lower() or "git" in k.lower()) and isinstance(getattr(_task_interface, k), str)}
     backing = SimplerBacking("preflight")
     try:
+        native = load()
+        require(native.run08_ub_grant_bytes() > 0, "host_ub_abi")
         require(len(backing.view) == BACKING_BYTES, "backing_extent")
         require(backing.identity["allocated_bytes"] == BACKING_BYTES, "allocator_extent")
         source_head = head(ROOT/"source/pypto/runtime")
@@ -48,6 +51,9 @@ def main():
              pypto_module_path=importlib.util.find_spec("pypto").origin,
              pto_isa_source_head=head(ROOT/"source/pto-isa"),
              cann_lib=file_identity(CANN/"lib64/libascendcl.so"),
+             host_ub_shim=file_identity(LIBRARY),
+             host_ub_lib=file_identity("/usr/lib64/liburma.so"),
+             host_ub_device=DEVICE, host_ub_eid=host_eid(DEVICE),
              backing=backing.identity)
     finally:
         backing.close()

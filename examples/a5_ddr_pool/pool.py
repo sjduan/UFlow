@@ -6,7 +6,6 @@ descriptions, without introducing a second authority or another backing.
 """
 
 import argparse
-import base64
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -24,8 +23,8 @@ ALIGN = 65536
 DATA_BYTES = 4 * ALIGN
 BACKING_BYTES = DATA_BYTES + 2 * ALIGN
 GUARD = bytes((index * 13 + 157) & 255 for index in range(ALIGN))
-MAX_LINE = 2 * DATA_BYTES + 8192
-PROTOCOL = "uflow-run08-a5-ddr/1"
+MAX_LINE = 8192
+PROTOCOL = "uflow-run08-a5-ddr/2"
 CLIENT_AUTHORITY = {"writer": "rw", "reader": "r", "fault": "rw", "device": "rw"}
 
 
@@ -49,18 +48,6 @@ def actor_key(key, actor):
 def signed(key, message):
     raw = json.dumps(message, separators=(",", ":"), sort_keys=True).encode("ascii")
     return hmac.digest(bytes.fromhex(key), raw, "sha256").hex()
-
-
-def encode_bytes(data):
-    return base64.b64encode(data).decode("ascii")
-
-
-def decode_bytes(value):
-    require(isinstance(value, str), "expected_base64")
-    try:
-        return base64.b64decode(value, validate=True)
-    except ValueError as error:
-        raise Rejected("expected_base64") from error
 
 
 def emit(event, **fields):
@@ -134,6 +121,7 @@ class Lease:
     state: str = "Active"
     pending: bool = False
     host_fault_copy_finished: bool = False
+    host_registration: object = None
 
     @property
     def lo(self):
@@ -256,6 +244,7 @@ class Authority:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.native = None
+        self.host_ub = None
         self.preserve_backing = False
 
     def describe(self):
@@ -268,6 +257,7 @@ class Authority:
             "binding_generation": self.generation, "provider_session_id": self.session,
             "allowed_offset_bytes": 0, "allowed_bytes": DATA_BYTES,
             "backing": self.backing.identity,
+            "host_ub": self.host_ub.identity if self.host_ub is not None else None,
         }
 
     def validate_session(self, request, actor):
@@ -335,8 +325,8 @@ class Authority:
             sequence = self.operation_sequence
             self.reap_expired()
             try:
-                data = self.operate(op, request, actor)
-            except Rejected as error:
+                data = self.operate(op, request, actor, peer)
+            except (Rejected, RuntimeError) as error:
                 emit("owner_reject", region=self.node, peer=peer, actor=actor,
                      op=op[:64], seq=sequence, reason=str(error))
                 return {"ok": False, "error": str(error), "seq": sequence}
@@ -344,7 +334,7 @@ class Authority:
                  seq=sequence, version=data.get("content_version"), offset=data.get("offset"))
             return {"ok": True, "seq": sequence, "result": data}
 
-    def operate(self, op, request, actor):
+    def operate(self, op, request, actor, peer):
         if op == "describe":
             return self.describe()
         if actor == "control":
@@ -381,32 +371,50 @@ class Authority:
         if actor == "device" and op in ("native_prepare", "native_finish"):
             return self.native_operation(op, request, session)
         lease = self.region.validate(session, request.get("lease"))
-        start, end = ALIGN + lease.lo, ALIGN + lease.hi
-        if op == "read":
-            require(not lease.write and not lease.pending, "active_read_required")
-            data = bytes(self.backing.view[start:end])
-            return {"payload": encode_bytes(data), "sha256": sha(data),
-                    "offset": lease.lo, "content_version": lease.identity["content_version"],
-                    "completion_kind": "immediate"}
         if op == "release":
             self.region.release(lease)
             return {}
-        if op == "write":
-            require(lease.write and not lease.pending, "active_write_required")
-            data = decode_bytes(request.get("payload"))
-            digest = sha(data)
-            require(len(data) == end - start and digest == request.get("sha256"), "write_payload_validation")
-            self.backing.view[start:end] = data
-            version = self.region.publish(lease, digest)
-            return {"content_version": version, "offset": lease.lo, "sha256": digest,
-                    "completion_state": "complete", "completion_kind": "immediate"}
-        if op == "host_fault" and actor == "fault":
-            require(lease.write and not lease.pending, "active_write_required")
-            self.backing.view[start:start + 64] = bytes([0xAF]) * 64
+        if op in ("host_begin", "host_finish") and actor != "device":
+            return self.host_operation(op, request, actor, peer, lease)
+        raise Rejected("unknown_operation")
+
+    def host_operation(self, op, request, actor, peer, lease):
+        if op == "host_begin":
+            nbytes = request.get("nbytes")
+            require(type(nbytes) is int and nbytes == lease.hi - lease.lo, "host_transfer_extent")
+            require(type(request.get("write")) is bool and request["write"] == lease.write,
+                    "host_transfer_access")
+            require(not lease.pending, "host_transfer_already_pending")
+            if peer == self.config.get("address"):
+                grant = {"local_path": str(self.backing.path), "backing": self.backing.identity,
+                         "data_offset": ALIGN}
+            else:
+                from host_ub import address
+
+                require(self.host_ub is not None, "host_ub_not_ready")
+                lease.host_registration, desc = self.host_ub.register(
+                    address(self.backing.view, ALIGN + lease.lo), nbytes, lease.write, export=True)
+                grant = {"ub_grant": desc}
+            lease.pending = True
+            return grant
+
+        require(lease.pending, "host_transfer_grant_required")
+        discard = request.get("discard", False)
+        require(type(discard) is bool and (not discard or actor == "fault" and lease.write),
+                "invalid_host_completion")
+        digest = sha(self.backing.view[ALIGN + lease.lo:ALIGN + lease.hi])
+        require(digest == request.get("sha256"), "host_owner_readback_failed")
+        if lease.host_registration is not None:
+            self.host_ub.unregister(lease.host_registration)
+            lease.host_registration = None
+        lease.pending = False
+        if discard:
             lease.host_fault_copy_finished = True
             self.region.unknown(lease)
-            return {"state": "Unknown", "offset": lease.lo, "nbytes": end - start}
-        raise Rejected("unknown_operation")
+            return {"state": "Unknown", "offset": lease.lo}
+        version = self.region.publish(lease, digest) if lease.write else lease.identity["content_version"]
+        return {"content_version": version, "offset": lease.lo, "sha256": digest,
+                "completion_state": "complete"}
 
     def native_operation(self, op, request, session):
         require(self.node == "B", "device_registration_is_only_on_region_B")
@@ -474,7 +482,7 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps(response, separators=(",", ":")).encode("ascii") + b"\n")
 
 
-class Server(socketserver.ThreadingTCPServer):
+class ControlServer(socketserver.ThreadingTCPServer):
     daemon_threads = False
     request_queue_size = 16
 
@@ -508,10 +516,15 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 def serve(config):
+    from host_ub import Endpoint
+
     backing = SimplerBacking(config["node"])
     authority = Authority(config, backing)
+    ub = None
     try:
-        with Server((config["address"], 0), authority, config) as server:
+        ub = Endpoint(config["ub_device"], receiver=True)
+        authority.host_ub = ub
+        with ControlServer((config["address"], 0), authority, config) as server:
             server.timeout = 0.15
             emit("owner_ready", **authority.describe(), port=server.server_address[1])
             deadline = time.monotonic() + config["max_seconds"]
@@ -521,13 +534,21 @@ def serve(config):
         emit("owner_drained", normal=authority.stop.is_set() and not authority.preserve_backing, **proof)
         require(authority.stop.is_set(), "owner_time_budget_exhausted")
     finally:
-        if authority.preserve_backing or authority.native is not None:
-            backing.preserve()
-            emit("backing_quarantined", region=authority.node, path=str(backing.path),
-                 published=False, **backing.identity)
-        else:
-            backing.close()
-            emit("backing_retired", region=authority.node, unlinked=True, **backing.identity)
+        pending = any(lease.pending or lease.state == "Unknown" for lease in authority.region.leases.values())
+        try:
+            if ub is not None and not pending:
+                ub.close()
+        except BaseException:
+            authority.preserve_backing = True
+            raise
+        finally:
+            if authority.preserve_backing or pending:
+                backing.preserve()
+                emit("backing_quarantined", region=authority.node, path=str(backing.path),
+                     published=False, **backing.identity)
+            else:
+                backing.close()
+                emit("backing_retired", region=authority.node, unlinked=True, **backing.identity)
 
 
 def rpc(address, actor, auth, op, **fields):

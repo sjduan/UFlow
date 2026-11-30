@@ -14,7 +14,7 @@ from host_run import CANN, HERE, INSTALL, NODES, SCENE, logged, package, python_
 def native_files(helper):
     names = ["CMakeLists.txt", "aiv_transport.asc", "hixl_transport.cpp"]
     entries = {name: HERE / "native" / name for name in names}
-    for name in ("device_part.py", "pool.py", "host_cases.py"):
+    for name in ("device_part.py", "pool.py", "host_cases.py", "host_ub.py"):
         entries[name] = HERE / name
     entries["a5_cleanup.py"] = helper
     return entries

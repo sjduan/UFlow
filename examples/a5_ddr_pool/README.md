@@ -2,8 +2,8 @@
 
 从 Windows 控制端通过 PyPTO 运行。控制端需要 Python 3.10+ 和已有
 `a5dt-1`、`a5dt-2` SSH 别名。双方继续使用 Run011 的独立 Conda
-环境和 CANN 9.3.0。每次选择新的用例名和本地证据目录。控制面用
-每轮临时 HMAC，合成载荷从客户端直接走管理网 TCP 到 owner。
+环境和 CANN 9.3.0。两机 Host 需要 `gcc`、`umdk-urma-devel` 和
+`udmac0d1e2` 的 EID 0。每次选择新的用例名和本地证据目录。
 
 ## Host 入口
 
@@ -16,13 +16,19 @@ python -B examples/a5_ddr_pool/host_run.py host-101 --evidence /path/to/host-101
 保护区。目录按两份实际 allocation 记 768 KiB，租约和注册视图
 不另计容量。各区域的 owner 独立仲裁其范围和发布版本。
 
+跨机载荷通过 Host UDMA 的 URMA CTP 拷贝到原 DDR。owner 按租约
+登记原 backing 子区间，客户端等本地完成队列的回执。owner 复核
+原区域哈希后注销该段并发布版本。同机客户端映射并核对原 SHM
+的身份。TCP 帧交换目录、租约、段描述符和回执，使用每轮临时
+HMAC。Host 矩阵在两方向各取证 GET 和 PUT，全程用 Host 资源。
+
 端点适配器使用 UFlow `uf-core/src/idl.rs` 的 placement、binding、
 完成种类以及 `uf-daemon/src/pool_ranges.rs` 的 64 KiB 范围、
 半开重叠、完整租约身份、单版本读和 Unknown 终态规则。它是 Demo
 专属的 Host 协议适配，未改公共 daemon 协议。失败的准备写不修改
-backing。模拟的完成未知实际在 owner 同步写入少量字节，在事务发布
-前进入 Unknown，冲突范围无法再获租约。确认没有后续 CPU 搬运后
-只将内容标为 Invalid，再退役封闭的测试池。
+backing。故障用例在真实 UB 写完成后故意不发布该版本，进入
+Unknown，验证冲突范围无法再获租约。测试确认传输已排空后标记
+该范围 Invalid，再退役封闭的测试池。
 
 ## Device 入口
 
