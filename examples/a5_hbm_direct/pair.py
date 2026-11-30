@@ -1,0 +1,298 @@
+"""Prepare one private control pair, submit two one-card jobs and verify retirement.
+
+Run this on the submitter with the configured PyPTO SSH jump. Both role
+directories must already pass prepare_host.sh. Keep a different case per run.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import ipaddress
+import json
+from pathlib import Path
+import re
+import secrets
+import shlex
+import subprocess
+import time
+
+
+ROOT = "/data/disk2/users/duanshijin/uflow/run08-a5-hbm-20261130"
+HOSTS = {"P": "a5dt-1", "D": "a5dt-2"}
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=4",
+       "-o", "ServerAliveCountMax=2", "-J", "PyPTO"]
+TICKET = re.compile(r"(?<!\w)task_\d+(?:_\d+)+(?!\w)")
+TERMINAL = {"completed", "failed", "cancelled"}
+
+CASE_SETUP = """
+import json, os, pathlib, socket, sys
+scene, path = map(pathlib.Path, sys.argv[1:])
+data = json.load(sys.stdin)
+if not (scene / 'prepared/host-ready.json').is_file():
+    raise RuntimeError('Host readiness gate missing')
+if scene.resolve() != scene or not path.is_relative_to(scene / 'runs'):
+    raise RuntimeError('wrong role scope')
+with socket.socket() as s:
+    s.bind((data['local_ip'], 0))
+path.mkdir(mode=0o700)
+with (path / 'pair.private.json').open('x', encoding='ascii') as handle:
+    os.chmod(handle.name, 0o600)
+    json.dump(data, handle)
+print('role case prepared')
+"""
+
+CONTROL_PROBE = """
+import json, pathlib, socket, sys
+cfg = json.loads((pathlib.Path(sys.argv[1]) / 'pair.private.json').read_text())
+nonce = cfg['nonce'].encode('ascii')
+port = cfg['host_probe_port']
+if cfg['role'] == 'D':
+    with socket.socket() as bound:
+        bound.bind((cfg['local_ip'], port))
+        bound.settimeout(15)
+        bound.listen(1)
+        print('listening', flush=True)
+        conn, addr = bound.accept()
+    with conn:
+        conn.settimeout(5)
+        if addr[0] != cfg['peer_ip'] or conn.makefile('rb').readline(64) != nonce + b'\\n':
+            raise ValueError('control probe wrong peer')
+        conn.sendall(b'ok\\n')
+else:
+    with socket.create_connection((cfg['peer_ip'], port), 6,
+                                  source_address=(cfg['local_ip'], 0)) as conn:
+        conn.sendall(nonce + b'\\n')
+        if conn.makefile('rb').readline(8) != b'ok\\n':
+            raise ValueError('control probe rejected')
+print('paired Host probe passed')
+"""
+
+COLLECT = """
+import hashlib, json, pathlib, re, sys
+case = pathlib.Path(sys.argv[1])
+files = {}
+for name in ('launcher-events.jsonl','owner-events.jsonl','queue.log','round-cleanup.json'):
+    path = case / name
+    if not path.is_file(): continue
+    raw = path.read_bytes()
+    out = {'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+    if name.endswith('events.jsonl'):
+        # Keep operation codes and result fields, not exception strings that can include addresses.
+        events = [json.loads(line) for line in raw.splitlines() if line]
+        for event in events:
+            event.pop('error', None)
+            event.pop('reason', None)
+        out['events'] = events
+    elif name == 'round-cleanup.json':
+        try: out['proof']=json.loads(raw)
+        except ValueError: out['parsed']=False
+    files[name]=out
+native = []
+root = case / 'device-logs'
+for path in sorted(root.rglob('*')):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 64*1024*1024:
+        continue
+    found = []
+    with path.open('rb') as log:
+        for line_no, raw in enumerate(log, 1):
+            markers = [word for word in ('DEV_NET','UB_CTP','AicpuTsUrmaChannel',
+                                        'HixlCSClientConnect','BatchPutSync','HixlCSClientDestroy')
+                       if word.encode() in raw]
+            if markers:
+                found.append({'line':line_no,'markers':markers})
+    if found:
+        native.append({'path':str(path.relative_to(case)),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                       'matches':len(found),'rows':found[:70]})
+timing = {}
+for name in ('submitted-at','allocated-at','released-at','task.ticket','device','task.final'):
+    p = case / name
+    if p.is_file(): timing[name]=p.read_text().strip()
+print(json.dumps({'timing':timing,'files':files,'native_logs':native},sort_keys=True))
+"""
+
+
+def scene(role):
+    return f"{ROOT}/{role}"
+
+
+def remote_case(role, name):
+    return f"{scene(role)}/runs/{name}"
+
+
+def ssh(role, command, *, data=None, timeout=18, check=True, read=False):
+    attempts = 3 if read else 1
+    for i in range(attempts):
+        try:
+            proc = subprocess.run([*SSH, HOSTS[role], command], input=data, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if i + 1 >= attempts:
+                raise
+            time.sleep(1 + i)
+        else:
+            if proc.returncode != 255 or i + 1 >= attempts:
+                break
+            time.sleep(1 + i)
+    if check and proc.returncode:
+        hint = proc.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"{role} SSH exit={proc.returncode}: {hint[:700]}")
+    return proc
+
+
+def py(code, *args):
+    return shlex.join(["python3", "-B", "-c", code, *args])
+
+
+def ip_from_config(host):
+    cfg = subprocess.check_output(["ssh", "-G", host], stderr=subprocess.DEVNULL, text=True, timeout=5)
+    target = next(line.split(" ", 1)[1] for line in cfg.splitlines() if line.startswith("hostname "))
+    return str(ipaddress.IPv4Address(target))
+
+
+def setup(name, port):
+    ips = {role: ip_from_config(host) for role, host in HOSTS.items()}
+    nonce = secrets.token_hex(16)
+    for role in ("P", "D"):
+        peer = "P" if role == "D" else "D"
+        private = {"role": role, "session": name, "nonce": nonce, "local_ip": ips[role],
+                   "peer_ip": ips[peer], "local_host": HOSTS[role], "peer_host": HOSTS[peer],
+                   "control_port": port, "server_ip": ips["D"], "hixl_port": port + 1,
+                   "host_probe_port": port + 2}
+        ssh(role, py(CASE_SETUP, scene(role), remote_case(role, name)),
+            data=json.dumps(private).encode("ascii"))
+    with subprocess.Popen([*SSH, HOSTS["D"], py(CONTROL_PROBE, remote_case("D", name))],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as d:
+        # Host listener is itself bounded to 15s.
+        if d.stdout.readline().strip() != b"listening":
+            raise RuntimeError("D did not listen in Host probe")
+        p = ssh("P", py(CONTROL_PROBE, remote_case("P", name)), timeout=12)
+        out, _ = d.communicate(timeout=18)
+        if d.returncode != 0 or not all(b"paired Host probe passed" in x for x in (p.stdout, out)):
+            raise RuntimeError("paired Host control preflight failed")
+    print("P and D passed the CPU-only control socket preflight", flush=True)
+
+
+def submit(role, name, queue_timeout):
+    case = remote_case(role, name)
+    q = shlex.quote
+    runner = f'A5_TEST_CASE_DIR={q(case)} bash {q(scene(role)+"/source/examples/a5_hbm_direct/device_entry.sh")} {q(case)} "$TASK_DEVICE"'
+    task_cmd = shlex.join(["task-submit", "--device", "auto", "--device-num", "1", "--timeout",
+                           str(queue_timeout), "--max-time", "210", runner])
+    script = (f"set -eu; cd {q(case)}; test ! -e submitted-at; date -Ins > submitted-at; "
+              f"task=$({task_cmd}); printf '%s\\n' \"$task\" | tee task.ticket")
+    try:
+        proc = ssh(role, script, check=False)
+        ids = set(TICKET.findall(proc.stdout.decode(errors="replace")))
+    except subprocess.TimeoutExpired:
+        ids = set()
+    # Receipt loss may mean a live task. Search the unique case command and never resubmit.
+    if len(ids) != 1:
+        proc = ssh(role, shlex.join(["task-submit", "--find", case]), read=True)
+        ids = set(TICKET.findall(proc.stdout.decode(errors="replace")))
+    if len(ids) != 1:
+        raise RuntimeError(f"{role} queue receipt is missing or ambiguous; use --find with the case")
+    ticket = ids.pop()
+    ssh(role, f"printf '%s\\n' {q(ticket)} >{q(case+'/task.ticket')}")
+    print(f"{role} {ticket} submitted", flush=True)
+    return ticket
+
+
+def status(role, ticket):
+    proc = ssh(role, shlex.join(["task-submit", "--status", ticket]), read=True)
+    return proc.stdout.decode(errors="replace").strip()
+
+
+def first_state(text):
+    return text.split(maxsplit=1)[0] if text else "unknown"
+
+
+def wait_listener(name, ticket, seconds):
+    path = remote_case("D", name) + "/pair-listening"
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if ssh("D", "test -s " + shlex.quote(path), check=False, read=True).returncode == 0:
+            return
+        if first_state(status("D", ticket)) in TERMINAL:
+            raise RuntimeError("D ticket ended before paired listener was available")
+        time.sleep(1.5)
+    raise TimeoutError("bounded D queue/listener wait expired")
+
+
+def wait_terminal(role, ticket, timeout):
+    # --wait logs can have topology addresses, so keep those on the remote case.
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        state = status(role, ticket)
+        if first_state(state) in TERMINAL:
+            return state
+        time.sleep(1.5)
+    raise TimeoutError(f"{role} {ticket} did not reach a terminal state")
+
+
+def closeout(role, name, ticket, output):
+    case = remote_case(role, name)
+    q = shlex.quote
+    st = wait_terminal(role, ticket, 220)
+    print(f"{role} {ticket} {st}", flush=True)
+    script = (f"set -eu; cd {q(case)}; printf '%s\\n' {q(st)} >task.final; "
+              f"task-submit --log {q(ticket)} >queue.log 2>&1 || true; "
+              f"task-submit --device-usage {q(ticket)} --json >device-usage.json 2>&1 || true; "
+              f"python3 -B {q(scene(role)+'/source/a5_cleanup.py')} round {q(case)} --ticket {q(ticket)} "
+              "--apply >round-cleanup.json 2>&1; date -Ins >released-at")
+    cleanup = ssh(role, script, check=False, timeout=45)
+    evidence = ssh(role, py(COLLECT, case), read=True, timeout=45)
+    (output / (role + "-case.json")).write_bytes(evidence.stdout)
+    if cleanup.returncode:
+        raise RuntimeError(f"{role}: round cleanup failed, see raw round-cleanup.json on A5")
+    if role == "D":
+        for name in ("destination-0.bin", "destination-1.bin", "destination-2.bin"):
+            got = ssh(role, "cat -- " + q(case + "/" + name), check=False, read=True)
+            if got.returncode == 0:
+                if len(got.stdout) != 12288:
+                    raise RuntimeError("unexpected size for synthetic destination image")
+                (output / name).write_bytes(got.stdout)
+    return st
+
+
+def run(name, output, port, queue):
+    output.mkdir(parents=True, exist_ok=False)
+    setup(name, port)
+    tickets = {}
+    failure = None
+    try:
+        tickets["D"] = submit("D", name, queue)
+        wait_listener(name, tickets["D"], queue + 12)
+        tickets["P"] = submit("P", name, 21)
+    except Exception as error:
+        failure = error
+        for role, ticket in tickets.items():
+            if first_state(status(role, ticket)) in ("pending", "queued"):
+                ssh(role, shlex.join(["task-submit", "--cancel", ticket]), check=False)
+    finally:
+        (output / "tickets.json").write_text(json.dumps(tickets, indent=2) + "\n")
+    findings = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reports = {role: pool.submit(closeout, role, name, ticket, output) for role, ticket in tickets.items()}
+        for role, report in reports.items():
+            try:
+                findings[role] = report.result()
+            except Exception as error:
+                failure = failure or error
+    if failure:
+        raise failure
+    if findings.keys() != HOSTS.keys() or any(first_state(s) != "completed" for s in findings.values()):
+        raise SystemExit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--queue", type=int, default=90)
+    args = parser.parse_args()
+    if not (re.fullmatch(r"run08-[a-z0-9-]{6,50}", args.case)
+            and 32000 <= args.port <= 60000 and 15 <= args.queue <= 240):
+        parser.error("use a fresh run08-* case, a high control port, and a bounded queue")
+    run(args.case, args.output, args.port, args.queue)
+
+
+if __name__ == "__main__":
+    main()
