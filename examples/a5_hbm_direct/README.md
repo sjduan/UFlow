@@ -70,11 +70,14 @@ bounded batched PUT and a native drain/unregister witness.
    submitter must have both task hosts in its SSH config and the PyPTO jump
    alias. Pick an unused triplet of high ports. The submitter runs the Host
    control connectivity check before it submits. It requests one card per
-   host, passes the queue assignment, ties submission to unique case paths
-   and waits for terminal status.
+   host and immediately submits P after D's device runner records allocation.
+   Both tickets default to unlimited queue wait. A D runner that has already
+   received a card waits for the peer for up to 90 seconds before retiring.
+   Each device runner uses the queue assignment, and tickets and terminal
+   status are recorded under their own case paths.
 
    ```sh
-   python examples/a5_hbm_direct/pair.py run08-demo2-case001 --port 43771 --queue 90 --output <fresh-case-evidence-dir>
+   python examples/a5_hbm_direct/pair.py run08-demo2-case001 --port 43771 --queue 0 --output <fresh-case-evidence-dir>
    ```
 
    The collector keeps raw log originals in the respective remote role and

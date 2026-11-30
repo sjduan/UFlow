@@ -19,6 +19,7 @@ from uflow_session import DirectSession, RankRegion, TRANSPORT
 
 ROLE_HOSTS = {"P": "a5dt-1", "D": "a5dt-2"}
 MAX_MESSAGE = 65536
+PAIR_TIMEOUT = 90
 WIRE_TIMEOUT = 35
 OWNER_TIMEOUT = 150
 
@@ -86,7 +87,7 @@ def connect_wire(config, case):
     port = config["control_port"]
     if config["role"] == "D":
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.settimeout(WIRE_TIMEOUT)
+            listener.settimeout(PAIR_TIMEOUT)
             listener.bind((local, port))
             listener.listen(1)
             (case / "pair-listening").write_text("ready\n")
@@ -95,7 +96,15 @@ def connect_wire(config, case):
             conn.close()
             raise ValueError("unexpected control peer address")
     else:
-        conn = socket.create_connection((peer, port), timeout=10, source_address=(local, 0))
+        deadline = time.monotonic() + PAIR_TIMEOUT
+        while True:
+            try:
+                conn = socket.create_connection((peer, port), timeout=3, source_address=(local, 0))
+                break
+            except (ConnectionRefusedError, TimeoutError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
     wire = Wire(conn, config["session"], config["nonce"], config["role"])
     expected = {"host": config["peer_host"]}
     if wire.exchange("hello", {"host": config["local_host"]}) != expected:

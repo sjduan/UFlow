@@ -17,10 +17,10 @@ import time
 
 ROOT = "/data/disk2/users/duanshijin/uflow/run08-a5-hbm-20261130"
 HOSTS = {"P": "a5dt-1", "D": "a5dt-2"}
-SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=4",
-       "-o", "ServerAliveCountMax=2", "-J", "PyPTO"]
+SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15",
+       "-o", "ServerAliveCountMax=4", "-J", "PyPTO"]
 TICKET = re.compile(r"(?<!\w)task_\d+(?:_\d+)+(?!\w)")
-TERMINAL = {"completed", "failed", "cancelled"}
+TERMINAL = {"completed", "failed", "cancelled", "expired_unallocated"}
 
 CASE_SETUP = """
 import json, os, pathlib, socket, sys
@@ -63,6 +63,17 @@ else:
         if conn.makefile('rb').readline(8) != b'ok\\n':
             raise ValueError('control probe rejected')
 print('paired Host probe passed')
+"""
+
+WAIT_ALLOCATION = """
+import pathlib, sys, time
+marker = pathlib.Path(sys.argv[1])
+end = time.monotonic() + 25
+while time.monotonic() < end:
+    if marker.is_file() and marker.stat().st_size:
+        sys.exit(0)
+    time.sleep(0.1)
+sys.exit(1)
 """
 
 COLLECT = """
@@ -140,14 +151,15 @@ def py(code, *args):
     return shlex.join(["python3", "-B", "-c", code, *args])
 
 
-def ip_from_config(host):
-    cfg = subprocess.check_output(["ssh", "-G", host], stderr=subprocess.DEVNULL, text=True, timeout=5)
-    target = next(line.split(" ", 1)[1] for line in cfg.splitlines() if line.startswith("hostname "))
-    return str(ipaddress.IPv4Address(target))
+def control_ip(role):
+    connection = ssh(role, 'printf "%s\\n" "$SSH_CONNECTION"', read=True).stdout.decode("ascii").split()
+    if len(connection) != 4:
+        raise RuntimeError(f"{role} SSH did not report its local endpoint")
+    return str(ipaddress.IPv4Address(connection[2]))
 
 
 def setup(name, port):
-    ips = {role: ip_from_config(host) for role, host in HOSTS.items()}
+    ips = {role: control_ip(role) for role in HOSTS}
     nonce = secrets.token_hex(16)
     for role in ("P", "D"):
         peer = "P" if role == "D" else "D"
@@ -169,7 +181,7 @@ def setup(name, port):
     print("P and D passed the CPU-only control socket preflight", flush=True)
 
 
-def submit(role, name, queue_timeout):
+def submit(role, name, queue_timeout, dispatch):
     case = remote_case(role, name)
     q = shlex.quote
     runner = f'A5_TEST_CASE_DIR={q(case)} bash {q(scene(role)+"/source/examples/a5_hbm_direct/device_entry.sh")} {q(case)} "$TASK_DEVICE"'
@@ -177,6 +189,7 @@ def submit(role, name, queue_timeout):
                            str(queue_timeout), "--max-time", "210", runner])
     script = (f"set -eu; cd {q(case)}; test ! -e submitted-at; date -Ins > submitted-at; "
               f"task=$({task_cmd}); printf '%s\\n' \"$task\" | tee task.ticket")
+    dispatch[f"{role}_submit_started_ns"] = time.time_ns()
     try:
         proc = ssh(role, script, check=False)
         ids = set(TICKET.findall(proc.stdout.decode(errors="replace")))
@@ -189,49 +202,67 @@ def submit(role, name, queue_timeout):
     if len(ids) != 1:
         raise RuntimeError(f"{role} queue receipt is missing or ambiguous; use --find with the case")
     ticket = ids.pop()
-    ssh(role, f"printf '%s\\n' {q(ticket)} >{q(case+'/task.ticket')}")
     print(f"{role} {ticket} submitted", flush=True)
     return ticket
 
 
-def status(role, ticket):
-    proc = ssh(role, shlex.join(["task-submit", "--status", ticket]), read=True)
-    return proc.stdout.decode(errors="replace").strip()
+def status(role, name, ticket):
+    try:
+        proc = ssh(role, shlex.join(["task-submit", "--status", ticket]), read=True, check=False)
+    except subprocess.TimeoutExpired:
+        return ""
+    if proc.returncode == 255:
+        return ""
+    state = proc.stdout.decode(errors="replace").strip()
+    if state == "not_found":
+        marker = remote_case(role, name) + "/allocated-at"
+        if ssh(role, "test ! -e " + shlex.quote(marker), read=True, check=False).returncode == 0:
+            return "expired_unallocated"
+    if not state or state == "not_found" or proc.returncode:
+        raise RuntimeError(f"{role} {ticket} has no verifiable queue state")
+    return state
 
 
 def first_state(text):
     return text.split(maxsplit=1)[0] if text else "unknown"
 
 
-def wait_listener(name, ticket, seconds):
-    path = remote_case("D", name) + "/pair-listening"
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        if ssh("D", "test -s " + shlex.quote(path), check=False, read=True).returncode == 0:
-            return
-        if first_state(status("D", ticket)) in TERMINAL:
-            raise RuntimeError("D ticket ended before paired listener was available")
-        time.sleep(1.5)
-    raise TimeoutError("bounded D queue/listener wait expired")
+def wait_d_allocation(name, ticket):
+    marker = remote_case("D", name) + "/allocated-at"
+    while True:
+        try:
+            observed = ssh("D", py(WAIT_ALLOCATION, marker), timeout=35, check=False)
+            if observed.returncode == 0:
+                return time.time_ns()
+            state = first_state(status("D", name, ticket))
+        except subprocess.TimeoutExpired:
+            continue
+        if state in TERMINAL:
+            raise RuntimeError(f"D ticket ended before device allocation: {state}")
 
 
-def wait_terminal(role, ticket, timeout):
+def wait_terminal(role, name, ticket, peer_ticket):
     # --wait logs can have topology addresses, so keep those on the remote case.
-    end = time.monotonic() + timeout
+    end = time.monotonic() + 435
     while time.monotonic() < end:
-        state = status(role, ticket)
+        state = status(role, name, ticket)
         if first_state(state) in TERMINAL:
             return state
+        if (role == "P" and first_state(state) in ("pending", "queued") and peer_ticket
+                and first_state(status("D", name, peer_ticket)) in TERMINAL):
+            ssh(role, shlex.join(["task-submit", "--cancel", ticket]), check=False)
         time.sleep(1.5)
     raise TimeoutError(f"{role} {ticket} did not reach a terminal state")
 
 
-def closeout(role, name, ticket, output):
+def closeout(role, name, ticket, output, peer_ticket=None):
     case = remote_case(role, name)
     q = shlex.quote
-    st = wait_terminal(role, ticket, 220)
+    st = wait_terminal(role, name, ticket, peer_ticket)
     print(f"{role} {ticket} {st}", flush=True)
-    script = (f"set -eu; cd {q(case)}; printf '%s\\n' {q(st)} >task.final; "
+    script = (f"set -eu; cd {q(case)}; "
+              f"if test ! -s task.ticket; then printf '%s\\n' {q(ticket)} >task.ticket; fi; "
+              f"printf '%s\\n' {q(st)} >task.final; "
               f"task-submit --log {q(ticket)} >queue.log 2>&1 || true; "
               f"task-submit --device-usage {q(ticket)} --json >device-usage.json 2>&1 || true; "
               f"python3 -B {q(scene(role)+'/source/a5_cleanup.py')} round {q(case)} --ticket {q(ticket)} "
@@ -255,21 +286,30 @@ def run(name, output, port, queue):
     output.mkdir(parents=True, exist_ok=False)
     setup(name, port)
     tickets = {}
+    dispatch = {"queue_timeout_seconds": queue}
+    ticket_file = output / "tickets.json"
+    dispatch_file = output / "dispatch.json"
     failure = None
     try:
-        tickets["D"] = submit("D", name, queue)
-        wait_listener(name, tickets["D"], queue + 12)
-        tickets["P"] = submit("P", name, 21)
+        tickets["D"] = submit("D", name, queue, dispatch)
+        ticket_file.write_text(json.dumps(tickets, indent=2) + "\n")
+        dispatch_file.write_text(json.dumps(dispatch, indent=2) + "\n")
+        dispatch["D_allocation_observed_ns"] = wait_d_allocation(name, tickets["D"])
+        tickets["P"] = submit("P", name, queue, dispatch)
     except Exception as error:
         failure = error
         for role, ticket in tickets.items():
-            if first_state(status(role, ticket)) in ("pending", "queued"):
+            if first_state(status(role, name, ticket)) in ("pending", "queued"):
                 ssh(role, shlex.join(["task-submit", "--cancel", ticket]), check=False)
     finally:
-        (output / "tickets.json").write_text(json.dumps(tickets, indent=2) + "\n")
+        ticket_file.write_text(json.dumps(tickets, indent=2) + "\n")
+        dispatch_file.write_text(json.dumps(dispatch, indent=2) + "\n")
     findings = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        reports = {role: pool.submit(closeout, role, name, ticket, output) for role, ticket in tickets.items()}
+        reports = {
+            role: pool.submit(closeout, role, name, ticket, output, tickets.get("D") if role == "P" else None)
+            for role, ticket in tickets.items()
+        }
         for role, report in reports.items():
             try:
                 findings[role] = report.result()
@@ -286,11 +326,11 @@ def main():
     parser.add_argument("case")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--queue", type=int, default=90)
+    parser.add_argument("--queue", type=int, default=0, help="TaskQueue wait in seconds, or 0 for unlimited")
     args = parser.parse_args()
     if not (re.fullmatch(r"run08-[a-z0-9-]{6,50}", args.case)
-            and 32000 <= args.port <= 60000 and 15 <= args.queue <= 240):
-        parser.error("use a fresh run08-* case, a high control port, and a bounded queue")
+            and 32000 <= args.port <= 60000 and (args.queue == 0 or 15 <= args.queue <= 240)):
+        parser.error("use a fresh run08-* case, a high control port, and a valid queue wait")
     run(args.case, args.output, args.port, args.queue)
 
 
