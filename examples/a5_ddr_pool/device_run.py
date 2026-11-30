@@ -48,6 +48,21 @@ import subprocess, sys, time
 print('queue_submit_ns', time.time_ns(), flush=True)
 raise SystemExit(subprocess.call(sys.argv[1:]))
 """
+WAIT_FOR_ALLOCATION = r"""
+from pathlib import Path
+import sys, time
+path = Path(sys.argv[1])
+deadline = time.monotonic() + int(sys.argv[2])
+while True:
+    if path.is_file():
+        value = path.read_text().strip()
+        if value.isdecimal():
+            print(value)
+            raise SystemExit(0)
+    if time.monotonic() >= deadline:
+        raise SystemExit(1)
+    time.sleep(0.1)
+"""
 RETIRE = r"""
 from pathlib import Path
 import json, sys
@@ -59,11 +74,10 @@ if result.is_file():
 
 
 class Pair:
-    def __init__(self, build, case, evidence, queue_seconds, memory_mode, prepared, transport):
+    def __init__(self, build, case, evidence, memory_mode, prepared, transport):
         self.build = build
         self.case_name = case
         self.evidence = evidence
-        self.queue_seconds = queue_seconds
         self.memory_mode = memory_mode
         self.prepared = prepared
         self.transport = transport
@@ -114,7 +128,7 @@ class Pair:
             "HCCL_CONNECT_TIMEOUT": "120", "HCCL_EXEC_TIMEOUT": "50",
         }
         argv = ["task-submit", "--device", "auto", "--device-num", "1",
-                "--timeout", str(self.queue_seconds if node == "B" else 65), "--max-time", "190"]
+                "--timeout", "0", "--max-time", "190"]
         for key, val in env.items():
             argv.extend(["--env", f"{key}={val}"])
         argv.append(shlex.join(launch))
@@ -162,8 +176,12 @@ class Pair:
         self.statuses[node] = state
         return state
 
-    def allocation(self, node):
-        result = self.call(node, "allocation", ["cat", str(self.dirs[node]/"allocated-at")])
+    def allocation(self, node, wait_seconds=0):
+        marker = str(self.dirs[node] / "allocated-at")
+        argv = ["cat", marker]
+        if wait_seconds:
+            argv = ["python3", "-I", "-S", "-c", WAIT_FOR_ALLOCATION, marker, str(wait_seconds)]
+        result = self.call(node, "allocation", argv, timeout=max(28, wait_seconds + 15))
         if result.returncode == 0 and result.stdout.strip().isdigit():
             actual = int(result.stdout.strip())
             if node not in self.allocations:
@@ -173,15 +191,19 @@ class Pair:
             return True
         return False
 
-    def wait_allocation_B(self):
-        deadline = time.monotonic() + self.queue_seconds + 15
-        while time.monotonic() < deadline:
-            if self.allocation("B"):
-                return True
-            if self.status("B") in TERMINAL:
-                return False
-            time.sleep(4)
-        return False
+    def wait_allocation_B(self, keepalive):
+        renew_at = time.monotonic() + 120
+        while True:
+            try:
+                if self.allocation("B", wait_seconds=25):
+                    return True
+                if self.status("B") in TERMINAL:
+                    return False
+            except subprocess.TimeoutExpired:
+                pass
+            if time.monotonic() >= renew_at:
+                keepalive()
+                renew_at = time.monotonic() + 120
 
     def wait_terminal(self, seconds):
         deadline = time.monotonic() + seconds
@@ -249,16 +271,21 @@ class Pair:
     def run(self, scene, owners, key, pool_id, pool_epoch):
         keys = {name: actor_key(key, name) for name in ("device", "control")}
 
-        def owner(phase, **fields):
-            data = {"node": "B", "owners": owners, "keys": keys, "phase": phase, **fields}
-            args = python_command(scene["B"]/"host_cases.py", "native_control", "B")
-            p = self.call("B", "owner-" + phase, args, config_bytes(data))
+        def owner(phase, node="B", **fields):
+            data = {"node": node, "owners": owners, "keys": keys, "phase": phase, **fields}
+            args = python_command(scene[node] / "host_cases.py", "native_control", node)
+            p = self.call(node, "owner-" + phase, args, config_bytes(data))
             if p.returncode:
-                raise RuntimeError(f"B authority {phase} failed with exit {p.returncode}")
+                raise RuntimeError(f"{node} authority {phase} failed with exit {p.returncode}")
             return [json.loads(line) for line in p.stdout.splitlines()][-2]
 
         reservation = owner("prepare")
         grant, backing = reservation["grant"], reservation["backing"]
+
+        def keepalive():
+            owner("keepalive", node="A")
+            owner("keepalive", binding=grant["binding"])
+
         pair_key = secrets.token_hex(32)
         port = 43100 + secrets.randbelow(400)
         configuration = {"pool_id": pool_id, "pool_epoch": pool_epoch, "ipv4": [info[1] for info in NODES.values()],
@@ -279,7 +306,7 @@ class Pair:
                     raise RuntimeError(f"{node} could not prepare the scoped device case")
                 self.prepared_cases.add(node)
             self.submit("B")
-            if self.wait_allocation_B():
+            if self.wait_allocation_B(keepalive):
                 self.submit("A")
                 self.wait_terminal(245)
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
@@ -325,14 +352,13 @@ def main():
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--native-build", required=True)
     parser.add_argument("--native-proof", required=True, type=Path)
-    parser.add_argument("--queue-seconds", default=420, type=int)
     parser.add_argument("--memory-mode", choices=("direct-host", "mapped-host"), default="mapped-host")
     parser.add_argument("--transport", choices=("aiv", "hixl"), default="aiv")
     args = parser.parse_args()
     if not re.fullmatch(r"device-[a-z0-9-]{3,28}", args.case):
         parser.error("select a unique device-* case")
-    if not re.fullmatch(r"native-[a-z0-9-]{3,28}", args.native_build) or not 60 <= args.queue_seconds <= 600:
-        parser.error("select a prepared build and bounded queue duration")
+    if not re.fullmatch(r"native-[a-z0-9-]{3,28}", args.native_build):
+        parser.error("select a prepared build")
     prepared = json.loads(args.native_proof.read_bytes())
     if prepared.keys() != NODES.keys() or not all(
         row["prepared"] and row["root"] == str(SCENE/NODES[node][0]/args.native_build)
@@ -341,7 +367,7 @@ def main():
         for node, row in prepared.items()
     ):
         parser.error("both exact fresh Host preflights are required")
-    pair = Pair(args.native_build, args.case, args.evidence, args.queue_seconds, args.memory_mode, prepared, args.transport)
+    pair = Pair(args.native_build, args.case, args.evidence, args.memory_mode, prepared, args.transport)
 
     # Reproduce the Host matrix and hand its live original backing to the
     # devices. Each stage keeps its own result and share of the same epoch.

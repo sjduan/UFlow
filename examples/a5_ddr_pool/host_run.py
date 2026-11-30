@@ -61,6 +61,7 @@ print(json.dumps({'event':'source_installed', 'root':str(root), 'files':allow, '
 
 def ssh(node, argv):
     return ["ssh", "-J", "PyPTO", "-o", "BatchMode=yes", "-o", "ConnectTimeout=12",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
             NODES[node][0], shlex.join(str(arg) for arg in argv)]
 
 

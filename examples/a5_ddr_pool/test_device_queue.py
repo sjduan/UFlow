@@ -1,9 +1,9 @@
 """Regression checks for retiring a paired attempt that never got a card."""
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from device_run import Pair, TERMINAL
 
@@ -16,7 +16,7 @@ class DeviceQueueTests(TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.pair = Pair("native-fixture", "device-fixture", Path(directory.name), 1, "mapped-host", {}, "aiv")
+        self.pair = Pair("native-fixture", "device-fixture", Path(directory.name), "mapped-host", {}, "aiv")
         self.pair.tickets["B"] = "task_20261130_121050_123"
         self.pair.submitted["B"] = 1
         self.pair.prepared_cases.update(("A", "B"))
@@ -54,6 +54,21 @@ class DeviceQueueTests(TestCase):
     def test_allocation_marker_blocks_unallocated_classification(self):
         self.pair.call = Mock(side_effect=[response(b"not_found\n", 1), response(code=1)])
         self.assertNotIn(self.pair.status("B"), TERMINAL)
+
+    def test_submitting_a_task_uses_unlimited_queue_time(self):
+        self.pair.call = Mock(side_effect=[response(b"task_20261130_121050_123\n"), response()])
+        self.pair.submit("B")
+        argv = self.pair.call.call_args_list[0].args[2]
+        self.assertEqual(argv[argv.index("--timeout") + 1], "0")
+
+    def test_pending_queue_keeps_owners_alive_and_retries_status_timeout(self):
+        self.pair.allocation = Mock(side_effect=[TimeoutExpired("ssh", 40), False, True])
+        self.pair.status = Mock(return_value="pending")
+        keepalive = Mock()
+        with patch("device_run.time.monotonic", side_effect=[0, 135, 135, 170]):
+            self.assertTrue(self.pair.wait_allocation_B(keepalive))
+        keepalive.assert_called_once_with()
+        self.pair.allocation.assert_called_with("B", wait_seconds=25)
 
 
 if __name__ == "__main__":

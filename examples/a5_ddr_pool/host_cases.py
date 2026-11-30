@@ -10,7 +10,7 @@ import threading
 import time
 
 from host_ub import HostIO
-from pool import ALIGN, BACKING_BYTES, DATA_BYTES, emit, rpc, sha
+from pool import ALIGN, BACKING_BYTES, DATA_BYTES, NATIVE_SESSION_MS, emit, rpc, sha
 
 
 def check(value, message):
@@ -231,7 +231,7 @@ def native_control(config, region):
     device = Client(config, region, "device")
     phase = config["phase"]
     if phase == "prepare":
-        device.binding = device.call("open", ttl_ms=880000)
+        device.binding = device.call("open", ttl_ms=NATIVE_SESSION_MS)
         source = device.acquire(0, ALIGN, "r")
         target = device.acquire(2 * ALIGN, ALIGN, "w")
         grant = {"binding": device.binding, "source_lease": source, "target_lease": target}
@@ -244,6 +244,9 @@ def native_control(config, region):
     elif phase == "quarantine":
         proof = Client(config, region, "control").call("stop_and_preserve_native_unknown")
         emit("native_owner_quarantine", proof=proof)
+    elif phase == "keepalive":
+        Client(config, region, "control").call("keepalive", binding=config.get("binding"))
+        emit("native_owner_keepalive", region=region)
     else:
         raise ValueError("unknown native control phase")
 

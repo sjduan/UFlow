@@ -1,7 +1,8 @@
 """CPU checks of the transition from a Host lease to a native obligation."""
 import unittest
+from unittest.mock import patch
 
-from pool import ALIGN, BACKING_BYTES, GUARD, Authority, Rejected, sha
+from pool import ALIGN, BACKING_BYTES, GUARD, NATIVE_SESSION_MS, Authority, Rejected, sha
 
 
 class TestBacking:
@@ -75,6 +76,19 @@ class DeviceAuthorityTests(unittest.TestCase):
             self.operation("control", "stop")
         self.operation("control", "stop_and_preserve_native_unknown")
         self.assertTrue(self.authority.preserve_backing)
+
+    def test_queue_keepalive_renews_only_a_live_native_grant(self):
+        self.authority.config["max_seconds"] = 1050
+        self.authority.deadline = 110
+        session = self.authority.sessions[self.device["client_session"]]
+        session.deadline = 108
+        with patch("pool.time.monotonic", return_value=100):
+            self.operation("control", "keepalive", self.device)
+        self.assertEqual(self.authority.deadline, 1150)
+        self.assertEqual(session.deadline, 100 + NATIVE_SESSION_MS / 1000)
+        with patch("pool.time.monotonic", return_value=session.deadline + 1):
+            with self.assertRaisesRegex(Rejected, "stale_or_expired_binding"):
+                self.operation("control", "keepalive", self.device)
 
 
 class HostAuthorityTests(unittest.TestCase):

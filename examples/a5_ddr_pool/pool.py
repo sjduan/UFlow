@@ -24,6 +24,7 @@ DATA_BYTES = 4 * ALIGN
 BACKING_BYTES = DATA_BYTES + 2 * ALIGN
 GUARD = bytes((index * 13 + 157) & 255 for index in range(ALIGN))
 MAX_LINE = 8192
+NATIVE_SESSION_MS = 880000
 PROTOCOL = "uflow-run08-a5-ddr/2"
 CLIENT_AUTHORITY = {"writer": "rw", "reader": "r", "fault": "rw", "device": "rw"}
 
@@ -242,6 +243,7 @@ class Authority:
         self.node = config["node"]
         self.block = 1 if self.node == "A" else 2
         self.stop = threading.Event()
+        self.deadline = 0
         self.lock = threading.Lock()
         self.native = None
         self.host_ub = None
@@ -340,6 +342,17 @@ class Authority:
         if actor == "control":
             if op == "audit":
                 return self.audit()
+            if op == "keepalive":
+                now = time.monotonic()
+                require(now < self.deadline, "owner_time_budget_exhausted")
+                if request.get("binding") is not None:
+                    session = self.validate_session(request, "device")
+                    require(self.native is not None and all(
+                        lease.identity["client_session"] == session.binding["client_session"]
+                        for lease in self.native), "native_grant_required")
+                    session.deadline = now + NATIVE_SESSION_MS / 1000
+                self.deadline = now + self.config["max_seconds"]
+                return {}
             if op == "invalidate_drained_host_fault":
                 self.region.invalidate_drained_host_fault()
                 return self.audit()
@@ -526,9 +539,9 @@ def serve(config):
         authority.host_ub = ub
         with ControlServer((config["address"], 0), authority, config) as server:
             server.timeout = 0.15
+            authority.deadline = time.monotonic() + config["max_seconds"]
             emit("owner_ready", **authority.describe(), port=server.server_address[1])
-            deadline = time.monotonic() + config["max_seconds"]
-            while not authority.stop.is_set() and time.monotonic() < deadline:
+            while not authority.stop.is_set() and time.monotonic() < authority.deadline:
                 server.handle_request()
         proof = authority.audit()
         emit("owner_drained", normal=authority.stop.is_set() and not authority.preserve_backing, **proof)

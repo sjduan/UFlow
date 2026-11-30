@@ -34,7 +34,7 @@ Unknown，验证冲突范围无法再获租约。测试确认传输已排空后�
 
 ```sh
 python -B examples/a5_ddr_pool/native_prepare.py native-101 --evidence /path/to/native-101 --cleanup-helper /path/to/a5_cleanup.py
-python -B examples/a5_ddr_pool/device_run.py device-101 --native-build native-101 --native-proof /path/to/native-101/host-native-prepare.json --evidence /path/to/device-101 --memory-mode mapped-host --queue-seconds 420
+python -B examples/a5_ddr_pool/device_run.py device-101 --native-build native-101 --native-proof /path/to/native-101/host-native-prepare.json --evidence /path/to/device-101 --memory-mode mapped-host
 ```
 
 先用 Host 编译 HCOMM AIV 适配器。两端分别起新进程用设备 runner
@@ -48,8 +48,10 @@ HCOMM 在其中一个端点创建监听，两端通过控制消息交换实际�
 两个传输有各自的 `Drain` 和原生回执。B 的原 owner 根据整个区域和
 guard 校验发布目标范围的新版本。读取 A 的 HBM 用于证据比对。
 
-配对先等 a5dt-2 的 TaskQueue 实际分卡，再提交 a5dt-1。两个 runner 会合以后才
-调用 ACL。源与目的窗口和本次卡号分别从租约和 `TASK_DEVICE`
+配对先等 a5dt-2 的 TaskQueue 实际分卡，再提交 a5dt-1。排队时间
+不设上限，控制端在等卡期间续期两端 Host owner 和原 DDR 授权。
+两个 runner 会合后才调用 ACL，执行受任务运行时限约束。
+源与目的窗口和本次卡号分别从租约和 `TASK_DEVICE`
 取得。默认测试显式 Host DDR 映射路径，也可在新用例选择
 `--memory-mode direct-host` 单列直接 Host MR 行为。每轮保存选定
 backend、ticket、同机提交及归还时间线，以及原始完成和释放记录。
