@@ -14,7 +14,7 @@ from host_run import NODES, SCENE, config_bytes, execute, python_command, refuse
 from pool import ALIGN, actor_key, sha
 
 TASK = re.compile(rb"\btask_\d+(?:_\d+)+\b")
-TERMINAL = {"completed", "failed", "cancelled"}
+TERMINAL = {"completed", "failed", "cancelled", "expired_unallocated"}
 
 CREATE_CASE = r"""
 from pathlib import Path
@@ -71,6 +71,8 @@ class Pair:
         self.results = {}
         self.closed = {}
         self.uncertain_submission = set()
+        self.ever_running = set()
+        self.prepared_cases = set()
 
     def event(self, event, **fields):
         row = {"event": event, "time_ns": time.time_ns(), **fields}
@@ -135,6 +137,14 @@ class Pair:
         result = self.call(node, "status", ["task-submit", "--status", self.tickets[node]])
         label = result.stdout.decode(errors="replace").strip().split()
         state = label[0] if label else "unavailable"
+        if state == "running":
+            self.ever_running.add(node)
+        if state == "not_found" and node not in self.ever_running and node not in self.allocations:
+            # TaskQueue can remove an unallocated pending ticket upon cancel.
+            # The exact no-allocation marker and card/owner audits still apply.
+            p = self.call(node, "unallocated-marker", ["test", "!", "-e", str(self.dirs[node] / "allocated-at")])
+            if p.returncode == 0:
+                state = "expired_unallocated"
         if state != self.statuses.get(node):
             self.event("terminal" if state in TERMINAL else "ticket_state",
                        node=node, ticket=self.tickets[node], state=state)
@@ -173,7 +183,22 @@ class Pair:
                 time.sleep(4)
         return pending
 
+    def cleanup_case(self, node, ticket=None):
+        case = self.dirs[node]
+        command = ["python3", str(self.roots[node] / "a5_cleanup.py"), "round", str(case), "--apply"]
+        if ticket is not None:
+            command.extend(["--ticket", ticket])
+        cleanup = self.call(node, "round-cleanup", command, timeout=40)
+        if cleanup.returncode:
+            return {"scratch_cleanup_exit": cleanup.returncode, "session_input_removed": False}
+        discard = self.call(node, "discard-session-input", ["python3", "-I", "-S", "-c",
+                            "from pathlib import Path; import sys; (Path(sys.argv[1])/'pair-input.json').unlink()",
+                            str(case)])
+        return {"scratch_cleanup_exit": 0, "session_input_removed": discard.returncode == 0}
+
     def retire(self):
+        for node in sorted(self.prepared_cases - self.tickets.keys() - self.uncertain_submission):
+            self.closed[node] = {"state": "not_submitted", **self.cleanup_case(node)}
         pending = self.wait_terminal(25)
         for node in pending:
             state = self.statuses[node]
@@ -200,13 +225,8 @@ class Pair:
             result = self.call(node, "native-result", ["python3", "-I", "-S", "-c", RETIRE, str(case)])
             if result.returncode == 0 and result.stdout.strip():
                 self.results[node] = json.loads(result.stdout)
-            clean = self.call(node, "round-cleanup", ["python3", str(self.roots[node]/"a5_cleanup.py"),
-                                                     "round", str(case), "--ticket", ticket, "--apply"], timeout=40)
             self.closed[node] = {"ticket": ticket, "card_locks_returned": True,
-                                 "scratch_cleanup_exit": clean.returncode, "state": self.statuses[node]}
-            self.call(node, "discard-session-input", ["python3", "-I", "-S", "-c",
-                      "from pathlib import Path; import sys; (Path(sys.argv[1])/'pair-input.json').unlink()",
-                      str(case)])
+                                 "state": self.statuses[node], **self.cleanup_case(node, ticket)}
 
     def run(self, scene, owners, key, pool_id, pool_epoch):
         keys = {name: actor_key(key, name) for name in ("device", "control")}
@@ -239,6 +259,7 @@ class Pair:
                                  config_bytes(config))
                 if cert.returncode:
                     raise RuntimeError(f"{node} could not prepare the scoped device case")
+                self.prepared_cases.add(node)
             self.submit("B")
             if self.wait_allocation_B():
                 self.submit("A")
@@ -246,8 +267,7 @@ class Pair:
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             report["controller_error"] = str(error)
         finally:
-            if self.tickets:
-                self.retire()
+            self.retire()
         report["tickets"] = self.closed
         report["native"] = self.results
         before = expected("B", modified=True)
@@ -255,8 +275,11 @@ class Pair:
         a, b = (self.results.get(node, {}) for node in NODES)
         clean = all(v.get("native_cleanup") is True for v in (a, b))
         no_store = not self.uncertain_submission and all(
-            self.results.get(node, {}).get("native_cleanup") is True
-            and self.results[node]["D2RH"] == "not_run" for node in self.allocations)
+            (self.statuses[node] == "expired_unallocated" and node not in self.allocations)
+            or (self.results.get(node, {}).get("native_cleanup") is True
+                and self.results[node].get("D2RH") == "not_run")
+            for node in self.tickets
+        )
         if clean and a.get("D2RH") == b.get("D2RH") == "complete" and b.get("B_mapping_closed") is True:
             idx = TARGET_LANE * ALIGN + TARGET_OFFSET
             pattern = bytes(x ^ 0x5A for x in before[SOURCE_OFFSET:SOURCE_OFFSET + TRANSFER_BYTES])
