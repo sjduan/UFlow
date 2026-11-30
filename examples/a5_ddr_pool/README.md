@@ -41,16 +41,18 @@ python -B examples/a5_ddr_pool/device_run.py device-101 --native-build native-10
 实际加载同一产物，打印哈希与实际装入的 CANN 库。Host 预检通过后，
 Device 入口先运行相同的 Host 功能用例，保持这一次的 A、B owner，
 再发本轮 B 的读写租约。B rank 按 inode 校验映射了同一 DDR，
-只登记两个 64 KiB 授权区间。A rank 使用两个独立 HBM allocation，
+只登记两个 64 KiB 授权区间。HCCL rank graph 提供设备 UB CTP 端点。
+HCOMM 在其中一个端点创建监听，两端通过控制消息交换实际端口，
+再建立 AIV 通道。A rank 使用两个独立 HBM allocation，
 在 AIV 中完成 1 KiB 的 `ReadNbi`、消费和异或变换、`WriteNbi`。
 两个传输有各自的 `Drain` 和原生回执。B 的原 owner 根据整个区域和
 guard 校验发布目标范围的新版本。读取 A 的 HBM 用于证据比对。
 
-配对先等 B 的 TaskQueue 分配，再提交 A。两个 runner 会合以后才
+配对先等 a5dt-2 的 TaskQueue 实际分卡，再提交 a5dt-1。两个 runner 会合以后才
 调用 ACL。源与目的窗口和本次卡号分别从租约和 `TASK_DEVICE`
 取得。默认测试显式 Host DDR 映射路径，也可在新用例选择
 `--memory-mode direct-host` 单列直接 Host MR 行为。每轮保存选定
-backend、ticket、排队和实际运行区间，以及原始完成和释放记录。
+backend、ticket、同机提交及归还时间线，以及原始完成和释放记录。
 
 核对物理路径时，两条 Device 命令可同加 `--transport hixl`。
 这种用法从 Host 调用 CANN HIXL 的 `TransferSync`，报告物理方向

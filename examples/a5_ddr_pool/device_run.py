@@ -34,13 +34,19 @@ with (case/'pair-input.json').open('xb') as f:
 print('prepared')
 """
 CARD_PROOF = r"""
-import json, subprocess, sys
+import json, subprocess, sys, time
 ticket = sys.argv[1]
 d = json.loads(subprocess.check_output(['task-submit','--monitor','--json'],timeout=12))
 devices = d.get('devices')
 assert d.get('status') == 'ok' and devices
-print(json.dumps({'ticket':ticket, 'snapshot_ok':True,
+print(json.dumps({'ticket':ticket, 'snapshot_ok':True, 'confirmed_ns':time.time_ns(),
                   'remaining_card_locks':[v['id'] for v in devices if (v.get('allocation') or {}).get('task_id') == ticket]}))
+"""
+
+SUBMIT_WITH_CLOCK = r"""
+import subprocess, sys, time
+print('queue_submit_ns', time.time_ns(), flush=True)
+raise SystemExit(subprocess.call(sys.argv[1:]))
 """
 RETIRE = r"""
 from pathlib import Path
@@ -65,6 +71,7 @@ class Pair:
         self.roots = {n: SCENE / h / build for n, (h, _) in NODES.items()}
         self.tickets = {}
         self.submitted = {}
+        self.node_submitted = {}
         self.allocations = {}
         self.counter = 0
         self.statuses = {}
@@ -104,7 +111,7 @@ class Pair:
             "A5_TEST_CASE_DIR": case, "TMPDIR": case/"scratch", "TMP": case/"scratch",
             "TEMP": case/"scratch", "ASCEND_PROCESS_LOG_PATH": case/"device-logs",
             "ASCEND_WORK_PATH": case/"scratch", "HCCL_IF_IP": NODES[node][1],
-            "HCCL_CONNECT_TIMEOUT": "45", "HCCL_EXEC_TIMEOUT": "50",
+            "HCCL_CONNECT_TIMEOUT": "120", "HCCL_EXEC_TIMEOUT": "50",
         }
         argv = ["task-submit", "--device", "auto", "--device-num", "1",
                 "--timeout", str(self.queue_seconds if node == "B" else 65), "--max-time", "190"]
@@ -114,8 +121,12 @@ class Pair:
         self.submitted[node] = time.time_ns()
         self.uncertain_submission.add(node)
         try:
-            result = self.call(node, "submit", argv)
+            result = self.call(node, "submit", ["python3", "-I", "-S", "-c", SUBMIT_WITH_CLOCK, *argv])
             found = set(TASK.findall(result.stdout))
+            for line in result.stdout.splitlines():
+                if line.startswith(b"queue_submit_ns ") and line.split()[-1].isdigit():
+                    self.node_submitted[node] = int(line.split()[-1])
+                    break
         except subprocess.TimeoutExpired:
             found = set()
         if len(found) != 1:
@@ -179,6 +190,10 @@ class Pair:
             for node in tuple(pending):
                 if self.status(node) in TERMINAL:
                     pending.remove(node)
+            if len(self.tickets) == 2 and len(pending) == 1:
+                waiting = next(iter(pending))
+                if self.statuses[waiting] in ("queued", "pending"):
+                    break
             if pending:
                 time.sleep(4)
         return pending
@@ -216,12 +231,15 @@ class Pair:
             self.call(node, "task-log", ["task-submit", "--log", ticket], timeout=30)
             self.call(node, "device-usage", ["task-submit", "--device-usage", ticket, "--json"])
             proof = self.call(node, "card-proof", ["python3", "-I", "-S", "-c", CARD_PROOF, ticket])
-            if proof.returncode or json.loads(proof.stdout)["remaining_card_locks"]:
+            card = json.loads(proof.stdout) if proof.returncode == 0 else {}
+            if card.get("remaining_card_locks") != []:
                 raise RuntimeError(f"{node} exact task card release is not verified")
-            returned = time.time_ns()
+            allocated = self.allocations.get(node)
+            submitted = self.node_submitted.get(node)
+            confirmed = card.get("confirmed_ns")
             self.event("card_returned", node=node, ticket=ticket,
-                       queue_seconds=(self.allocations[node] - self.submitted[node]) / 1e9 if node in self.allocations else None,
-                       held_seconds_until_confirmed=(returned - self.allocations[node]) / 1e9 if node in self.allocations else None)
+                       queue_seconds=(allocated - submitted) / 1e9 if allocated and submitted else None,
+                       held_seconds_until_confirmed=(confirmed - allocated) / 1e9 if allocated and confirmed else None)
             result = self.call(node, "native-result", ["python3", "-I", "-S", "-c", RETIRE, str(case)])
             if result.returncode == 0 and result.stdout.strip():
                 self.results[node] = json.loads(result.stdout)

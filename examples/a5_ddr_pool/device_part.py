@@ -24,12 +24,13 @@ def load(path):
     for method, types in {
         "run08_abi": [], "run08_root_bytes": [], "run08_init": [c.c_int],
         "run08_root": [c.c_void_p], "run08_setup": [c.c_uint32, c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint32],
-        "run08_channel": [], "run08_move_stage": [c.c_uint32, c.c_void_p], "run08_fini": [],
+        "run08_prepare_channel": [c.POINTER(c.c_uint32)], "run08_channel": [c.c_uint16],
+        "run08_move_stage": [c.c_uint32, c.c_void_p], "run08_fini": [],
     }.items():
         symbol = getattr(native, method)
         symbol.argtypes = types
         symbol.restype = c.c_size_t if method == "run08_root_bytes" else c.c_int
-    require(native.run08_abi() == 1 and 1 <= native.run08_root_bytes() <= 8192, "native ABI mismatch")
+    require(native.run08_abi() == 3 and 1 <= native.run08_root_bytes() <= 8192, "native ABI mismatch")
     return native
 
 
@@ -173,11 +174,12 @@ def hixl_control(native, config, channel, device, pointers, mapping, result):
     return result
 
 
-def execute(library, case, transport):
+def execute(library, case, transport, device_argument):
     config = json.loads((case / "pair-input.json").read_bytes())
     device_text = os.environ["TASK_DEVICE"]
     require(device_text.isdecimal(), "exactly one queued device required")
     device = int(device_text)
+    require(device_argument is None or device_argument == device, "device argument differs from TaskQueue assignment")
     emit("allocated", pid=os.getpid(), birth=birth(), rank=config["rank"], device=device, case=str(case))
     (case / "allocated-at").write_text(f"{time.time_ns()}\n", encoding="ascii")
     require(transport == config.get("transport", "aiv"), "wrong prepared native transport")
@@ -213,10 +215,12 @@ def execute(library, case, transport):
                 return result
             root = c.create_string_buffer(native.run08_root_bytes())
             root_wire = None
-            if config["rank"] == 0:
-                require(native_ok("HcclGetRootInfo", native.run08_root(root)), "HcclGetRootInfo")
+            if config["rank"] == 0 and native_ok("HcclGetRootInfo", native.run08_root(root)):
                 root_wire = base64.b64encode(root.raw).decode("ascii")
             peer = channel.checkpoint("root_info", root_wire)
+            if (root_wire if config["rank"] == 0 else peer) is None:
+                result["first_failure"] = "HcclGetRootInfo"
+                return result
             if config["rank"] == 1:
                 root.raw = base64.b64decode(peer, validate=True)
             setup = native_ok("comm_and_register", native.run08_setup(
@@ -226,7 +230,16 @@ def execute(library, case, transport):
             if not (channel.checkpoint("mem_registered", setup) and setup):
                 result["first_failure"] = "comm_and_register"
                 return result
-            linked = native_ok("aiv_ub_ctp_channel", native.run08_channel())
+            listen_port = c.c_uint32()
+            ready = native_ok("aiv_ub_ctp_endpoint", native.run08_prepare_channel(c.byref(listen_port)))
+            local_port = listen_port.value if ready else None
+            peer_port = channel.checkpoint("aiv_listener", local_port)
+            if local_port is None or peer_port is None:
+                result["first_failure"] = "aiv_ub_ctp_endpoint"
+                return result
+            require(type(peer_port) is int and 0 <= peer_port <= 65535
+                    and bool(local_port) != bool(peer_port), "expected exactly one UB listener")
+            linked = native_ok("aiv_ub_ctp_channel", native.run08_channel(local_port or peer_port))
             if not (channel.checkpoint("aiv_channel", linked) and linked):
                 result["first_failure"] = "aiv_ub_ctp_channel"
                 return result
@@ -282,6 +295,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--case", type=Path)
+    parser.add_argument("--device", type=int, help="TaskQueue-injected device argument")
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--transport", choices=("aiv", "hixl"), default="aiv")
     args = parser.parse_args()
@@ -289,7 +303,7 @@ def main():
         preflight(args.library, args.transport)
         return
     require(args.case and Path(os.environ["A5_TEST_CASE_DIR"]) == args.case, "case marker mismatch")
-    result = execute(args.library, args.case, args.transport)
+    result = execute(args.library, args.case, args.transport, args.device)
     raise SystemExit(0 if result["D2RH"] == "complete" and result["native_cleanup"] else 1)
 
 
