@@ -216,12 +216,18 @@ class RankService:
             for batch in BATCHES:
                 session.check_segments(access, batch)
 
+            connection = {"links": 1}
             if self.role == "P":
                 link.arm()
                 link.confirm_remote(remote)
-            peer_can_submit = self.role == "D"
-            check_receipt(wire.exchange("connected", {"links": 1}), {"links": 1})
-            session.connected(access)
+                check_receipt(wire.exchange("connected", connection), connection)
+                session.connected(access)
+            else:
+                check_receipt(wire.recv("connected"), connection)
+                session.connected(access)
+                # P cannot submit a batch until D has acknowledged the connection.
+                peer_can_submit = True
+                wire.send("connected", connection)
             self.log("link_ready", connections=session.connects, selected_path=TRANSPORT)
 
             for index, batch in enumerate(BATCHES, 1):

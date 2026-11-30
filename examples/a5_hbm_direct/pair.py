@@ -102,16 +102,21 @@ for path in sorted(root.rglob('*')):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 64*1024*1024:
         continue
     found = []
+    seen = set()
+    matches = 0
     with path.open('rb') as log:
         for line_no, raw in enumerate(log, 1):
             markers = [word for word in ('DEV_NET','UB_CTP','AicpuTsUrmaChannel',
                                         'HixlCSClientConnect','BatchPutSync','HixlCSClientDestroy')
                        if word.encode() in raw]
             if markers:
-                found.append({'line':line_no,'markers':markers})
+                matches += 1
+                if len(found) < 70 or set(markers) - seen:
+                    found.append({'line':line_no,'markers':markers})
+                seen.update(markers)
     if found:
         native.append({'path':str(path.relative_to(case)),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
-                       'matches':len(found),'rows':found[:70]})
+                       'matches':matches,'rows':found})
 timing = {}
 for name in ('submitted-at','allocated-at','released-at','task.ticket','device','task.final'):
     p = case / name
@@ -317,7 +322,9 @@ def run(name, output, port, queue):
                 failure = failure or error
     if failure:
         raise failure
-    if findings.keys() != HOSTS.keys() or any(first_state(s) != "completed" for s in findings.values()):
+    if (findings.keys() != HOSTS.keys()
+            or any(first_state(s) != "completed" or ("exit=" in s and "(exit=0)" not in s)
+                   for s in findings.values())):
         raise SystemExit(1)
 
 

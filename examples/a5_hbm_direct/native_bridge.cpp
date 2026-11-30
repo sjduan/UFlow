@@ -128,12 +128,18 @@ int32_t demo_check_remote(void *client, uint64_t address, uint64_t bytes) {
     char **tags = nullptr;
     uint32_t count = 0;
     if (auto rc = HixlCSClientGetRemoteMem(client, &list, &tags, &count, kTimeoutMs); rc != 0) return rc;
-    if (count != 1 || list == nullptr || tags == nullptr || tags[0] == nullptr
-        || std::strcmp(tags[0], kRegionTag) != 0 || list[0].type != COMM_MEM_TYPE_DEVICE
-        || reinterpret_cast<uintptr_t>(list[0].addr) != address || list[0].size != bytes) {
-        return kWrongRemoteRegion;
+    if (list == nullptr || tags == nullptr) return kWrongRemoteRegion;
+    // HIXL can also publish its own device completion flag in this list.
+    bool matched = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (tags[i] == nullptr || std::strcmp(tags[i], kRegionTag) != 0) continue;
+        if (matched || list[i].type != COMM_MEM_TYPE_DEVICE
+            || reinterpret_cast<uintptr_t>(list[i].addr) != address || list[i].size != bytes) {
+            return kWrongRemoteRegion;
+        }
+        matched = true;
     }
-    return 0;
+    return matched ? 0 : kWrongRemoteRegion;
 }
 
 int32_t demo_put(void *client, const uint64_t *source, const uint64_t *destination,
