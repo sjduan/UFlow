@@ -18,8 +18,8 @@ U64 = ctypes.c_uint64
 FLAG = ctypes.c_bool
 
 
-def load():
-    lib = ctypes.CDLL(str(LIBRARY))
+def load(library=LIBRARY):
+    lib = ctypes.CDLL(str(library))
     signatures = {
         "run08_ub_open": (ctypes.c_char_p, FLAG, OUT),
         "run08_ub_register": (P, U64, U64, FLAG, U32, OUT, P),
@@ -56,8 +56,8 @@ def address(buffer, offset=0):
 
 
 class Endpoint:
-    def __init__(self, device, receiver):
-        self.lib = load()
+    def __init__(self, device, receiver, library=LIBRARY):
+        self.lib = load(library)
         self.handle = P()
         self.identity = {"transport": "host_ub_ctp", "device": device, "eid": host_eid(device)}
         checked(self.lib.run08_ub_open(device.encode("ascii"), receiver, ctypes.byref(self.handle)),

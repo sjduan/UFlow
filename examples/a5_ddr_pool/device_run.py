@@ -74,15 +74,18 @@ if result.is_file():
 
 
 class Pair:
-    def __init__(self, build, case, evidence, memory_mode, prepared, transport):
+    def __init__(self, build, case, evidence, memory_mode, prepared, transport, *,
+                 scene_root=SCENE, launcher=None, runtime_seconds=190):
         self.build = build
         self.case_name = case
         self.evidence = evidence
         self.memory_mode = memory_mode
         self.prepared = prepared
         self.transport = transport
-        self.dirs = {n: SCENE / h / "runs" / case for n, (h, _) in NODES.items()}
-        self.roots = {n: SCENE / h / build for n, (h, _) in NODES.items()}
+        self.launcher = launcher
+        self.runtime_seconds = runtime_seconds
+        self.dirs = {n: scene_root / h / "runs" / case for n, (h, _) in NODES.items()}
+        self.roots = {n: scene_root / h / build for n, (h, _) in NODES.items()}
         self.tickets = {}
         self.submitted = {}
         self.node_submitted = {}
@@ -120,6 +123,8 @@ class Pair:
         elf = "librun08_ddr.so" if self.transport == "aiv" else "librun08_hixl.so"
         inner = python_command(root/"device_part.py", "--library", str(root/"build"/elf),
                                "--case", str(case), "--transport", self.transport)
+        if self.launcher is not None:
+            inner = self.launcher(root, case)
         launch = ["flock", "-s", str(case.parent.parent/".a5-assets.lock"), *inner]
         env = {
             "A5_TEST_CASE_DIR": case, "TMPDIR": case/"scratch", "TMP": case/"scratch",
@@ -128,7 +133,7 @@ class Pair:
             "HCCL_CONNECT_TIMEOUT": "120", "HCCL_EXEC_TIMEOUT": "50",
         }
         argv = ["task-submit", "--device", "auto", "--device-num", "1",
-                "--timeout", "0", "--max-time", "190"]
+                "--timeout", "0", "--max-time", str(self.runtime_seconds)]
         for key, val in env.items():
             argv.extend(["--env", f"{key}={val}"])
         argv.append(shlex.join(launch))
