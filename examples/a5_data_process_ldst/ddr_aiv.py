@@ -3,6 +3,7 @@
 import ctypes as c
 from pathlib import Path
 
+from cases import COUNT
 
 PAGE_BYTES = 64 * 1024
 
@@ -90,7 +91,7 @@ class DdrAiv:
              remote_slot: int, remote_offset: int, size: int) -> dict:
         if (type(write) is not bool
                 or any(type(slot) is not int or slot not in (0, 1) for slot in (local_slot, remote_slot))
-                or type(size) is not int or size <= 0
+                or type(size) is not int or size != COUNT
                 or any(type(offset) is not int or not 0 <= offset <= PAGE_BYTES - size
                        for offset in (local_offset, remote_offset))):
             raise ValueError("transfer outside registered DDR AIV windows")
