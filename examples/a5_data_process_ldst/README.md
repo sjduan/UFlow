@@ -25,6 +25,7 @@ Use the installed `a5-test` cleanup helper and the configured A5 SSH aliases.
 python -B examples/a5_data_process_ldst/controller.py prepare build-001 --cleanup <a5_cleanup.py> --evidence <build-evidence>
 python -B examples/a5_data_process_ldst/controller.py run host-001 --host-only --build build-001 --host-ready <build-evidence>/host-ready.json --evidence <host-evidence>
 python -B examples/a5_data_process_ldst/controller.py run paired-001 --build build-001 --host-ready <build-evidence>/host-ready.json --evidence <paired-evidence>
+python -B examples/a5_data_process_ldst/verify_case.py <paired-evidence>
 ```
 
 The Host-only invocation uses zero cards. The paired invocation repeats
