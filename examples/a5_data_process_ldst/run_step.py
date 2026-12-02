@@ -25,7 +25,7 @@ def run_step(wire, node, catalog, move, actors, owners, path, execute, verify):
             started = time.time_ns()
             witness = execute()
             local_receipt = {"event": native_event(move, path, started), "witness": witness}
-            emit("native_complete", move=move.name, actor=actor, **local_receipt)
+            emit("native_complete", move=move.name, actor=actor, receipt=local_receipt)
         peer_receipt = wire.checkpoint(move.name + "-receipt", local_receipt)
         receipt = local_receipt if node == move.executor else peer_receipt
         if (not receipt or receipt["event"]["status"] != "complete"

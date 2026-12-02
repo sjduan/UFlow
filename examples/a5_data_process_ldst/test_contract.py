@@ -1,9 +1,13 @@
 import copy
+from contextlib import redirect_stdout
+import io
+import json
 import unittest
 
 from cases import HOST, DEVICE, digest, image
 from contract import Catalog, check_grants
 from pool import ALIGN, Rejected, Session
+from run_step import run_step
 
 
 HOST_PATH = {"transport": "host_ub_ctp", "operands": {"r": "cpu_va", "w": "urma_mr"}}
@@ -87,6 +91,26 @@ class DataContract(unittest.TestCase):
             region.acquire(session, 12, 0, ALIGN, "w")
         with self.assertRaises(Rejected):
             region.acquire(session, 13, 4 * ALIGN, ALIGN, "r")
+
+    def test_verified_completion_is_reported_and_published(self):
+        move = HOST[0]
+        path = {**HOST_PATH, "engine": "liburma", "completion": "urma_jfc"}
+        peer = self.b.admit(move, ACTOR, path)
+        proofs = {name: {"owner": OWNERS[name]["fingerprint"], "sha256": digest(image(name, (move,)))}
+                  for name in ("Addr", "Bddr")}
+
+        class Wire:
+            def checkpoint(self, label, data):
+                return {"grants": peer, "authorized": True, "receipt": None,
+                        "visible": {"Bddr": proofs["Bddr"]}}[label.rsplit("-", 1)[1]]
+
+        events = io.StringIO()
+        with redirect_stdout(events):
+            result = run_step(Wire(), "A", self.a, move, {"A": ACTOR}, OWNERS, path,
+                              lambda: {"api": "urma_write"}, lambda name, _: proofs[name])
+        self.assertEqual(result["completion"]["event"]["status"], "complete")
+        self.assertEqual([json.loads(mark)["event"] for mark in events.getvalue().splitlines()],
+                         ["authorized", "native_complete", "published"])
 
 
 if __name__ == "__main__":

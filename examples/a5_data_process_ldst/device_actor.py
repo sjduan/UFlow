@@ -14,7 +14,7 @@ from ddr_aiv import DdrAiv
 from device_part import Exchange
 from fabric import ComputeOwner, FabricExecutor
 from host_provider import actor, identify, load_json, original_ddr_proof, write_private
-from pool import ALIGN, BACKING_BYTES, emit
+from pool import ALIGN, BACKING_BYTES, DATA_BYTES, emit
 from run_step import run_step
 
 
@@ -76,6 +76,7 @@ def run(case, build, device):
                 tag = identify({"allocation_kind": "aclrtMallocPhysical/FabricV2", "host": NODES[node],
                                 "owner_pid": allocated["owner_pid"], "device_index": device,
                                 "physical_bytes": allocated["extent"],
+                                "data_offset_bytes": ALIGN, "usable_bytes": DATA_BYTES,
                                 "descriptor_sha256": digest(allocated["descriptor"]),
                                 "original_va_sha256": fingerprint((owner.pid, allocated["owner_va"]))})
                 report["compute_owner"] = tag
@@ -90,16 +91,19 @@ def run(case, build, device):
                           peer + "hbm": other["hbm"], peer + "ddr": other["ddr"]}
                 catalog = Catalog(node, config["pool_epoch"], {hbm: tag, ddr: provider["owner"]}, HOST)
                 views = {hbm: executor.import_region(allocated["descriptor"], BACKING_BYTES)}
-                views[peer + "hbm"] = executor.import_region(peer_descriptor, BACKING_BYTES)
-                local_actor = actor(node, config, execution="simpler-l2-aiv", bare_pid=executor.bare_pid,
-                                    device=device, views={k: fingerprint((executor.bare_pid, v.va, v.extent))
-                                                          for k, v in views.items()})
-                actors = {node: local_actor, peer: wire.checkpoint("views", local_actor)}
-                report["actors"] = actors
-                emit("fabric_views", node=NODES[node], actor=local_actor, physical_owners=owners,
-                     physical_placement_count=len(catalog.snapshot()), whitelist_count=len(permitted))
+                def meet_views(label):
+                    ours = actor(node, config, execution="simpler-l2-aiv", bare_pid=executor.bare_pid,
+                                 device=device, views={k: fingerprint((executor.bare_pid, v.va, v.extent))
+                                                       for k, v in views.items()})
+                    emit("fabric_views", node=NODES[node], actor=ours, physical_owners=owners,
+                         physical_placement_count=len(catalog.snapshot()), whitelist_count=len(permitted))
+                    return {node: ours, peer: wire.checkpoint(label, ours)}
 
-                for move in DEVICE[:3]:
+                def owner_verify(name, completed):
+                    return {"owner": owners[name]["fingerprint"], "owner_pid": owner.pid,
+                            "sha256": owner.verify(image(name, completed)), "bytes": BACKING_BYTES}
+
+                def run_fabric(move, actors):
                     def native_fabric():
                         src = views[move.source.resource].va + ALIGN + move.source.offset
                         dst = views[move.target.resource].va + ALIGN + move.target.offset
@@ -108,13 +112,14 @@ def run(case, build, device):
                                 "peer_target": move.target.node != node,
                                 "source_operand": fingerprint(src), "target_operand": fingerprint(dst)}
 
-                    def owner_verify(name, completed):
-                        return {"owner": owners[name]["fingerprint"], "owner_pid": owner.pid,
-                                "sha256": owner.verify(image(name, completed)), "bytes": BACKING_BYTES}
+                    return run_step(wire, node, catalog, move, actors, owners, FABRIC, native_fabric, owner_verify)
 
-                    report["device_moves"].append(
-                        run_step(wire, node, catalog, move, actors, owners, FABRIC, native_fabric, owner_verify)
-                    )
+                report["device_moves"].append(run_fabric(DEVICE[0], meet_views("local-views")))
+                views[peer + "hbm"] = executor.import_region(peer_descriptor, BACKING_BYTES)
+                actors = meet_views("both-views")
+                report["actors"] = actors
+                for move in DEVICE[1:3]:
+                    report["device_moves"].append(run_fabric(move, actors))
                 report["after_fabric_placements"] = catalog.snapshot()
 
                 (provider_case / "device-using-provider").touch()

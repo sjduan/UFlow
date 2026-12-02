@@ -11,7 +11,7 @@ from cases import HOST, NODES, PLAN, image, verify_image
 from contract import Catalog, fingerprint
 from device_part import Exchange
 from host_ub import DEVICE, Endpoint, address, checked
-from pool import ALIGN, SimplerBacking, emit
+from pool import ALIGN, DATA_BYTES, SimplerBacking, emit
 from run_step import run_step
 
 
@@ -116,7 +116,8 @@ def run(case, build):
     name = node + "ddr"
     backing = SimplerBacking(node)
     backing.view[:] = image(name, ())
-    owned = identify({**backing.identity, "host": NODES[node]})
+    owned = identify({**backing.identity, "host": NODES[node],
+                      "data_offset_bytes": ALIGN, "usable_bytes": DATA_BYTES})
     local = actor(node, config, execution="host-ddr-provider")
     catalog = Catalog(node, config["pool_epoch"], {name: owned})
     preserve = False
@@ -165,7 +166,8 @@ def run(case, build):
             backing.preserve()
         else:
             backing.close()
-        write_private(case / "provider-retired.json", {"state": result, "owner": owned})
+        retained = {"local_path": str(backing.path)} if preserve else {}
+        write_private(case / "provider-retired.json", {"state": result, "owner": owned, **retained})
         emit("provider_retired", state=result, node=NODES[node], owner=owned)
 
 
