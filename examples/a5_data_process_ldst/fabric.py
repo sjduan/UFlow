@@ -133,7 +133,7 @@ class FabricExecutor:
         self._views.append((view, mapping))
         return view
 
-    def copy(self, src_va: int, dst_va: int, nbytes: int):
+    def copy(self, src_va: int, dst_va: int, nbytes: int, *, workspace=None):
         from simpler.task_interface import TaskArgs
 
         if self._worker is None or not self._fenced:
@@ -141,10 +141,16 @@ class FabricExecutor:
         if any(type(value) is not int or value <= 0 or value % ALIGNMENT
                for value in (src_va, dst_va, nbytes)):
             raise ValueError("Fabric copy operands must be positive and 32-byte aligned")
-        for address in (src_va, dst_va):
-            if not any(view.va <= address and address + nbytes <= view.va + view.used
-                       for view, _ in self._views):
+        imported = [any(view.va <= address and address + nbytes <= view.va + view.used
+                        for view, _ in self._views) for address in (src_va, dst_va)]
+        if workspace is None:
+            if not all(imported):
                 raise ValueError("Fabric copy exceeds an imported authorized range")
+        else:
+            work_base, work_bytes = workspace
+            operand = dst_va if imported[0] else src_va
+            if sum(imported) != 1 or not work_base <= operand <= work_base + work_bytes - nbytes:
+                raise ValueError("local work HBM requires one authorized imported operand and a bounded window")
         if src_va < dst_va + nbytes and dst_va < src_va + nbytes:
             raise ValueError("overlapping Fabric copy operands")
         args = TaskArgs()

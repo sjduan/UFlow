@@ -21,13 +21,20 @@ def run_step(wire, node, catalog, move, actors, owners, path, execute, verify):
             raise RuntimeError("peer did not approve both native operands")
         attempted = True
         local_receipt = None
+        submission_error = None
         if node == move.executor:
             started = time.time_ns()
-            witness = execute()
-            local_receipt = {"event": native_event(move, path, started), "witness": witness}
-            emit("native_complete", move=move.name, actor=actor, receipt=local_receipt)
+            try:
+                witness = execute()
+                local_receipt = {"event": native_event(move, path, started), "witness": witness}
+                emit("native_complete", move=move.name, actor=actor, receipt=local_receipt)
+            except Exception as exc:
+                submission_error = exc
+                local_receipt = {"error": f"{type(exc).__name__}: {exc}"}
         peer_receipt = wire.checkpoint(move.name + "-receipt", local_receipt)
         receipt = local_receipt if node == move.executor else peer_receipt
+        if receipt and receipt.get("error"):
+            raise RuntimeError(f"{move.name} native submission failed: {receipt['error']}") from submission_error
         if (not receipt or receipt["event"]["status"] != "complete"
                 or receipt["event"]["bytes_done"] != move.target.size
                 or receipt["event"]["plan_id"] != PLAN.index(move) + 1
@@ -35,8 +42,15 @@ def run_step(wire, node, catalog, move, actors, owners, path, execute, verify):
             raise RuntimeError("one matching native completion is required")
         after = (*catalog.completed, move)
         names = {move.source.resource, move.target.resource}
-        local_proof = {name: verify(name, after) for name in sorted(names & catalog.owners.keys())}
+        verification_error = None
+        try:
+            local_proof = {name: verify(name, after) for name in sorted(names & catalog.owners.keys())}
+        except Exception as exc:
+            verification_error = exc
+            local_proof = {"error": f"{type(exc).__name__}: {exc}"}
         remote_proof = wire.checkpoint(move.name + "-visible", local_proof)
+        if err := local_proof.get("error") or remote_proof.get("error"):
+            raise RuntimeError(f"{move.name} owner verification failed: {err}") from verification_error
         if local_proof.keys() & remote_proof.keys():
             raise RuntimeError("two authorities claimed the same original allocation")
         verification = {**local_proof, **remote_proof}

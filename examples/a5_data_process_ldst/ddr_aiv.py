@@ -1,4 +1,4 @@
-"""Borrowed HBM and POSIX DDR windows on one AIV UB CTP connection."""
+"""Local HBM work windows and original POSIX DDR over AIV UB CTP."""
 
 import ctypes as c
 from pathlib import Path
@@ -25,6 +25,7 @@ class DdrAiv:
             "abi": [],
             "root": [ptr],
             "start": [uint, ptr, ptr, ptr],
+            "workspace": [uint, c.POINTER(ptr)],
             "prepare": [c.POINTER(uint)],
             "connect": [c.c_uint16],
             "copy": [c.c_bool, uint, uint, uint, uint, uint],
@@ -40,7 +41,7 @@ class DdrAiv:
         self._lib.run08_root_bytes.restype = c.c_size_t
         self.abi = self._lib.run08_ddr_aiv_abi()
         self.root_bytes = self._lib.run08_root_bytes()
-        if self.abi != 1 or not 1 <= self.root_bytes <= 8192:
+        if self.abi != 2 or not 1 <= self.root_bytes <= 8192:
             raise RuntimeError("DDR AIV ABI mismatch")
 
     @property
@@ -57,13 +58,23 @@ class DdrAiv:
         self._call("root", root)
         return root.raw
 
-    def start(self, rank: int, root: bytes, pages: tuple[int, int]):
+    def start(self, rank: int, root: bytes, pages: tuple[int, int] | None):
         if type(rank) is not int or rank not in (0, 1) or len(root) != self.root_bytes:
             raise ValueError("invalid DDR AIV rank or HCCL root info")
         pointer_limit = (1 << (c.sizeof(c.c_void_p) * 8)) - PAGE_BYTES
-        if len(pages) != 2 or any(type(page) is not int or not 0 < page <= pointer_limit for page in pages):
-            raise ValueError("expected two valid DDR AIV window bases")
+        if rank == 0:
+            if pages is not None:
+                raise ValueError("rank A owns its HBM work windows")
+            pages = (0, 0)
+        elif (pages is None or len(pages) != 2
+              or any(type(page) is not int or not 0 < page <= pointer_limit for page in pages)):
+            raise ValueError("rank B requires two original DDR window bases")
         self._call("start", rank, c.create_string_buffer(root, self.root_bytes), *pages)
+
+    def workspace(self, slot):
+        address = c.c_void_p()
+        self._call("workspace", slot, c.byref(address))
+        return address.value
 
     def prepare(self) -> int:
         port = c.c_uint32()
@@ -89,7 +100,7 @@ class DdrAiv:
             "engine": "AIV",
             "protocol": "UB_CTP",
             "instruction": "WriteNbi+Drain" if write else "ReadNbi+Drain",
-            "local_address_kind": "fabric_v2_imported_hbm_va",
+            "local_address_kind": "hcomm_registered_work_hbm",
             "local_slot": local_slot,
             "local_offset_bytes": local_offset,
             "remote_address_kind": "hcomm_mr",

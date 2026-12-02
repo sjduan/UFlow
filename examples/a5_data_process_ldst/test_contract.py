@@ -112,6 +112,37 @@ class DataContract(unittest.TestCase):
         self.assertEqual([json.loads(mark)["event"] for mark in events.getvalue().splitlines()],
                          ["authorized", "native_complete", "published"])
 
+    def test_native_failure_reaches_peer_before_quarantine(self):
+        move = HOST[0]
+        path = {**HOST_PATH, "engine": "liburma", "completion": "urma_jfc"}
+        catalogs = {"A": self.a, "B": self.b}
+        grants = {node: catalog.admit(move, ACTOR, path) for node, catalog in catalogs.items()}
+        for catalog in catalogs.values():
+            catalog.abort(move)
+        fault = {}
+
+        class Wire:
+            def __init__(self, node):
+                self.node = node
+                self.peer_grants = grants["B" if node == "A" else "A"]
+
+            def checkpoint(self, label, data):
+                step = label.rsplit("-", 1)[1]
+                if step == "receipt" and self.node == "A":
+                    fault.update(data)
+                    return None
+                return {"grants": self.peer_grants, "authorized": True, "receipt": fault}[step]
+
+        def fail():
+            raise RuntimeError("device completion unknown")
+
+        for node in catalogs:
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "device completion unknown"):
+                run_step(Wire(node), node, catalogs[node], move, {"A": ACTOR},
+                         OWNERS, path, fail, self.fail)
+            self.assertTrue(catalogs[node].unknown)
+            self.assertFalse(catalogs[node].completed)
+
     def test_all_hops_keep_one_object_version(self):
         owners = {**OWNERS, "Bhbm": {"fingerprint": "original-B-HBM", "generation": 1, "device_index": 1}}
         catalogs = {node: Catalog(node, "fixture", {k: v for k, v in owners.items() if k[0] == node})

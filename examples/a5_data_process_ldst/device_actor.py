@@ -129,7 +129,7 @@ def run(case, build, device):
                     pages = (address(mapping, ALIGN), address(mapping, 3 * ALIGN))
                     root = None
                 else:
-                    pages = (views[hbm].va + 2 * ALIGN, views[hbm].va + 3 * ALIGN)
+                    pages = None
                     root = b64(bridge.root_info())
                 other_root = wire.checkpoint("ddr-hccl-root", root)
                 bridge.start(config["rank"], decode(root if root is not None else other_root), pages)
@@ -149,11 +149,24 @@ def run(case, build, device):
                              "completion": "AIV_HCOMM_Drain",
                              "operands": {"r": "device_va" if write else "hcomm_mr",
                                           "w": "hcomm_mr" if write else "device_va"},
-                             "fallback_reason": "No verified peer AIV VA for original POSIX DDR"}
+                             "fallback_reason": "No verified peer AIV VA for original POSIX DDR",
+                             "local_staging": "registered HBM in the same data process"}
 
                     def native_ddr():
-                        return bridge.copy(write, 0 if write else 1, 2048 if write else 4096,
-                                           1, 512, move.source.size)
+                        slot = int(write)
+                        workspace = bridge.workspace(slot)
+                        nbytes = move.source.size
+                        owner_span = move.source if write else move.target
+                        original = views[hbm].va + ALIGN + owner_span.offset
+                        if write:
+                            executor.copy(original, workspace, nbytes, workspace=(workspace, ALIGN))
+                        receipt = bridge.copy(write, slot, 0, 1, 512, nbytes)
+                        if not write:
+                            executor.copy(workspace, original, nbytes, workspace=(workspace, ALIGN))
+                        return {**receipt, "original_hbm_access": "Fabric V2 TLOAD/TSTORE",
+                                "local_stage": "before_ub" if write else "after_ub",
+                                "original_hbm_operand": fingerprint(original),
+                                "workspace_operand": fingerprint(workspace)}
 
                     def check_owner(name, completed):
                         if name == ddr:
