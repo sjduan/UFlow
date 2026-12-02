@@ -4,7 +4,7 @@ import io
 import json
 import unittest
 
-from cases import HOST, DEVICE, digest, image
+from cases import HOST, DEVICE, PLAN, digest, image
 from contract import Catalog, check_grants
 from pool import ALIGN, Rejected, Session
 from run_step import run_step
@@ -111,6 +111,28 @@ class DataContract(unittest.TestCase):
         self.assertEqual(result["completion"]["event"]["status"], "complete")
         self.assertEqual([json.loads(mark)["event"] for mark in events.getvalue().splitlines()],
                          ["authorized", "native_complete", "published"])
+
+    def test_all_hops_keep_one_object_version(self):
+        owners = {**OWNERS, "Bhbm": {"fingerprint": "original-B-HBM", "generation": 1, "device_index": 1}}
+        catalogs = {node: Catalog(node, "fixture", {k: v for k, v in owners.items() if k[0] == node})
+                    for node in "AB"}
+        buffers = {key: bytearray(image(key, ())) for key in owners}
+        for index, move in enumerate(PLAN):
+            path = HOST_PATH if move in HOST else DEVICE_PATH
+            actor = {**ACTOR, "node": f"a5dt-{1 if move.executor == 'A' else 2}"}
+            grants = [g for catalog in catalogs.values() for g in catalog.admit(move, actor, path)]
+            check_grants(move, grants, actor, owners, path)
+            src, dst = move.source, move.target
+            payload = buffers[src.resource][ALIGN + src.offset:ALIGN + src.end]
+            self.assertEqual(payload, src.payload)
+            buffers[dst.resource][ALIGN + dst.offset:ALIGN + dst.end] = payload
+            after = PLAN[:index + 1]
+            for name in buffers:
+                self.assertEqual(buffers[name], image(name, after))
+            proof = {key: digest(buffers[key]) for key in (src.resource, dst.resource)}
+            for catalog in catalogs.values():
+                catalog.publish(move, {"bytes_done": dst.size}, proof)
+                self.assertTrue(all(place["version"] == 1 for place in catalog.snapshot()))
 
 
 if __name__ == "__main__":
