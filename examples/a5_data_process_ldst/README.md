@@ -40,8 +40,11 @@ The HBM kernel and orchestration are from the verified Run011 2026-12-02
 independent data-process reference. Host URMA and device HCOMM are based
 on the accepted Run08 adapters. The Host provider probes the returned
 CPU mapping for each direction. The device data process probes the original
-DDR allocation's local device alias for a Fabric V2 handle. Each result
-records the real address kind, backend, execution process and owner checks.
+DDR allocation's local device alias for a Fabric V2 handle. The DDR-to-HBM
+and HBM-to-DDR routes use HCOMM across the two hosts. On the initiating
+host, Fabric V2 AIV loads and stores connect the compute owner's HBM
+view and the registered HCOMM work window. Each result records the real
+address kind, backend, execution process and owner checks.
 
 The batch root is `/data/disk2/users/duanshijin/uflow/run08-a5-data-process-ldst-20261203/<host>`
 on both hosts. After all exact task tickets and provider processes are
